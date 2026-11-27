@@ -1,12 +1,24 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
-<<<<<<< HEAD
-import { handleSiteAnalytics } from "./site-analytics.js";
-import { handleIndicatorAccess, handleIndicatorEvent, handleIndicatorStats } from "./indicator-access.js";
-=======
 import { handleIndicatorAccess } from "./indicator-access.js";
-import { handleSiteAnalytics } from "./site-analytics.js";
->>>>>>> 490812c (update index)
+import { handleAiAnalysis } from "./ai-analysis.js";
+import { handleCandles } from "./candles-endpoint.js";
+import { handleAiEngine } from "./ai-engine.js";
+
+// Kolom TP1/TP2 untuk tabel signals (dibuat otomatis sekali; aman dijalankan berulang)
+let _sigColsOk = false;
+async function ensureSignalCols(env) {
+  if (_sigColsOk) return;
+  const info = await env.DB.prepare("PRAGMA table_info(signals)").all();
+  const have = new Set((info.results || []).map((r) => r.name));
+  const need = [["tp1", "REAL"], ["tp2", "REAL"], ["tp1_hit", "INTEGER DEFAULT 0"], ["tp2_hit", "INTEGER DEFAULT 0"]];
+  for (const [name, type] of need) {
+    if (!have.has(name)) {
+      try { await env.DB.prepare(`ALTER TABLE signals ADD COLUMN ${name} ${type}`).run(); } catch (e) { /* sudah ada */ }
+    }
+  }
+  _sigColsOk = true;
+}
 export { SignalHub } from "./signal-hub.js";
 export { TickWatcher } from "./tick-watcher.js";
 
@@ -366,22 +378,6 @@ async fetch(request,env,ctx){
 
 const url = new URL(request.url);
 
-// Verifikasi akses indikator ZONA A1 via Exness Partnership API
-if (url.pathname === "/api/indicator-access") {
-  const accessRes = await handleIndicatorAccess(request, env, ctx);
-  if (accessRes) return accessRes;
-}
-
-// Hitung pengunjung web (POST /api/site-visit, GET /api/site-visit-stats)
-{
-  const siteRes = await handleSiteAnalytics(request, env);
-  if (siteRes) return siteRes;
-}
-
-// Analitik Akses Indikator: event dari web (view/klik) + statistik untuk dashboard MATARY
-if (url.pathname === "/api/indicator-event") return handleIndicatorEvent(request, env, ctx);
-if (url.pathname === "/api/indicator-stats") return handleIndicatorStats(request, env);
-
 // Tick Watcher diagnostic endpoint (public read-only status).
 if (url.pathname === "/tick-watcher/status" && request.method === "GET") {
   try {
@@ -431,19 +427,31 @@ if (url.pathname === "/tick-watcher/ensure" && request.method === "POST") {
   }
 }
 
-// Website analytics — page visits for zonaa1.matary.id
-if (url.pathname === "/api/site-visit" || url.pathname === "/api/site-visit-stats") {
-  const visitRes = await handleSiteAnalytics(request, env);
-  if (visitRes) return visitRes;
+// ZONA SNAPSHOT API — data zona dari EA ke dashboard
+// Candle dari EA untuk Chart AI di website (POST EA, GET publik)
+if (url.pathname === "/api/candles") {
+  const cd = await handleCandles(request, env);
+  if (cd) return cd;
 }
 
-// Akses indikator ZONA A1 V1/V2 — verifikasi akun Exness via Partnership API
-if (url.pathname === "/api/indicator-access" || url.pathname === "/api/indicator-access-stats" || url.pathname === "/api/admin/partner-probe") {
+// Analisis hybrid multi-timeframe: hanya berjalan saat tombol Analyze ditekan.
+if (url.pathname === "/api/ai-analyze") {
+  const ae = await handleAiEngine(request, env);
+  if (ae) return ae;
+}
+
+// Analisa AI untuk kartu di website (GET publik, POST admin)
+if (url.pathname === "/api/ai-analysis") {
+  const aa = await handleAiAnalysis(request, env);
+  if (aa) return aa;
+}
+
+// Akses indikator ZONA A1 V1/V2 — verifikasi kode lewat Partnership API
+if (url.pathname === "/api/indicator-access" || url.pathname === "/api/admin/partner-probe") {
   const ia = await handleIndicatorAccess(request, env, ctx);
   if (ia) return ia;
 }
 
-// ZONA SNAPSHOT API — data zona dari EA ke dashboard
 if (url.pathname === "/api/zones") {
   try {
     const zr = await handleZones(request, env);
@@ -706,18 +714,16 @@ ticket,
 account_name,
 
 magic,
-profit
+profit,
+tp1,
+tp2,
+level
 }=body;
 
 
 
 
-const evtType =
-event_type==="CLOSE"
-?
-"CLOSE"
-:
-"OPEN";
+const evtType = event_type==="CLOSE" ? "CLOSE" : (event_type==="PARTIAL" ? "PARTIAL" : "OPEN");
 
 
 
@@ -746,6 +752,24 @@ CLOSE UPDATE
 =============================
 */
 
+
+/* PARTIAL: TP1/TP2 kena (sebagian posisi ditutup EA) */
+if(evtType==="PARTIAL"){
+await ensureSignalCols(env);
+const lvl=Number(level);
+if((lvl!==1&&lvl!==2)||!ticket){
+return json({error:"invalid partial"},400);
+}
+const col=lvl===1?"tp1_hit":"tp2_hit";
+await env.DB.prepare(`UPDATE signals SET ${col}=1 WHERE ticket=? AND status='RUNNING'`).bind(ticket).run();
+const updatedP=await env.DB.prepare(`SELECT * FROM signals WHERE ticket=?`).bind(ticket).first();
+if(!updatedP){
+return json({ok:true,signal:null});
+}
+const hubP=getHub(env);
+await hubP.fetch("https://internal/broadcast",{method:"POST",body:JSON.stringify(updatedP)});
+return json({ok:true,signal:updatedP});
+}
 
 if(evtType==="CLOSE"){
 
@@ -969,6 +993,12 @@ magic
 
 )
 .run();
+
+await ensureSignalCols(env);
+if(tp1!=null||tp2!=null){
+await env.DB.prepare("UPDATE signals SET tp1=?, tp2=? WHERE id=?").bind(tp1??null,tp2??null,result.meta.last_row_id).run();
+}
+
 
 
 
