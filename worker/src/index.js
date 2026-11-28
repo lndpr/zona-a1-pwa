@@ -1,5 +1,7 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
+import { handleSiteAnalytics } from "./site-analytics.js";
+import { handleIndicatorAccess, handleIndicatorEvent, handleIndicatorStats } from "./indicator-access.js";
 export { SignalHub } from "./signal-hub.js";
 export { TickWatcher } from "./tick-watcher.js";
 
@@ -358,6 +360,22 @@ async fetch(request,env,ctx){
 
 
 const url = new URL(request.url);
+
+// Verifikasi akses indikator ZONA A1 via Exness Partnership API
+if (url.pathname === "/api/indicator-access") {
+  const accessRes = await handleIndicatorAccess(request, env, ctx);
+  if (accessRes) return accessRes;
+}
+
+// Hitung pengunjung web (POST /api/site-visit, GET /api/site-visit-stats)
+{
+  const siteRes = await handleSiteAnalytics(request, env);
+  if (siteRes) return siteRes;
+}
+
+// Analitik Akses Indikator: event dari web (view/klik) + statistik untuk dashboard MATARY
+if (url.pathname === "/api/indicator-event") return handleIndicatorEvent(request, env, ctx);
+if (url.pathname === "/api/indicator-stats") return handleIndicatorStats(request, env);
 
 // Tick Watcher diagnostic endpoint (public read-only status).
 if (url.pathname === "/tick-watcher/status" && request.method === "GET") {
