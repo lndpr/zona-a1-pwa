@@ -4557,6 +4557,13 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
  var inp=document.getElementById("a1IaInput"),btn=document.getElementById("a1IaBtn"),msg=document.getElementById("a1IaMsg"),box=document.getElementById("a1IaLinks");
  if(!inp||!btn)return;
  var KEY="a1_ia_account",busy=false;
+ /* Analitik: ID pengunjung anonim yang sama dengan penghitung kunjungan web */
+ function vid(){try{var v=localStorage.getItem("zona_a1_visitor_id_v1")||"";return /^[a-f0-9-]{30,40}$/i.test(v)?v:""}catch(e){return ""}}
+ function track(ev){var v=vid();if(!v)return;try{fetch(API+"/api/indicator-event",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({visitorId:v,event:ev}),keepalive:true}).catch(function(){})}catch(e){}}
+ (function(){var card=document.getElementById("a1IndicatorAccess"),sent=false;if(!card)return;
+  function fire(){if(sent)return;sent=true;track("view")}
+  if("IntersectionObserver" in window){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting&&e.intersectionRatio>=.4){fire();io.disconnect()}})},{threshold:[.4]});io.observe(card)}
+ })();
  var T={
   invalid_format:"Kode harus berupa angka (6–12 digit).",
   rate_limited:"Terlalu banyak percobaan. Coba lagi sekitar 1 jam lagi.",
@@ -4572,7 +4579,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
   box.textContent="";
   (list||[]).forEach(function(l){
    var el;
-   if(l&&l.url&&/^https:\/\//i.test(l.url)){el=document.createElement("a");el.href=l.url;el.target="_blank";el.rel="noopener noreferrer";el.textContent="Buka "+l.name+" ↗"}
+   if(l&&l.url&&/^https:\/\//i.test(l.url)){el=document.createElement("a");el.href=l.url;el.target="_blank";el.rel="noopener noreferrer";el.textContent="Buka "+l.name+" ↗";(function(n){el.addEventListener("click",function(){track(/V2/i.test(n)?"click_v2":"click_v1")})})(l.name||"")}
    else{el=document.createElement("span");el.textContent=(l&&l.name?l.name+": ":"")+"Link belum tersedia, hubungi admin"}
    box.appendChild(el);
   });
@@ -4583,7 +4590,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
   box.textContent="";
   busy=true;btn.disabled=true;btn.textContent="Memeriksa…";say("");
   try{
-   var r=await fetch(API+"/api/indicator-access",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({account:acc})});
+   var r=await fetch(API+"/api/indicator-access",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({account:acc,visitorId:vid()})});
    var d=await r.json().catch(function(){return{}});
    if(d.ok){
     try{localStorage.setItem(KEY,acc)}catch(e){}
