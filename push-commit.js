@@ -59,9 +59,20 @@ export function ensureSchema(db) {
         db.prepare("CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, created_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS push_state (zone_key TEXT PRIMARY KEY, inside INTEGER NOT NULL, last_sent INTEGER NOT NULL DEFAULT 0)"),
         db.prepare("CREATE TABLE IF NOT EXISTS zone_trigger_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, triggered INTEGER NOT NULL DEFAULT 0, trigger_price REAL, triggered_at INTEGER, last_seen INTEGER NOT NULL)"),
+        db.prepare("CREATE TABLE IF NOT EXISTS zone_announcement_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, announced_at INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0)"),
         db.prepare("CREATE TABLE IF NOT EXISTS zone_price_state (symbol TEXT PRIMARY KEY, last_price REAL NOT NULL, updated_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS push_last (id INTEGER PRIMARY KEY, title TEXT, body TEXT, tag TEXT, ts INTEGER)"),
+        db.prepare("CREATE TABLE IF NOT EXISTS usd_holiday_push_state (holiday_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"),
       ])
+      .then(async () => {
+        // Migrasi tabel lama agar zona yang sempat hilang bisa diberi grace period.
+        try {
+          await db.prepare("ALTER TABLE zone_announcement_state ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0").run();
+        } catch (e) {
+          // D1/SQLite mengembalikan error jika kolom sudah ada; error lain tetap dilempar.
+          if (!String((e && e.message) || e).toLowerCase().includes("duplicate column")) throw e;
+        }
+      })
       .catch((e) => { schemaReady = null; throw e; });
   }
   return schemaReady;
@@ -250,8 +261,10 @@ function num(v) {
 }
 
 // HARUS identik dengan triggerKey() di zones-endpoint.js (status TRIGGERED di dashboard dicocokkan lewat key ini).
+// Harus sama dengan triggerKey() di zones-endpoint.js. Jangan masukkan lo/hi:
+// perubahan kecil batas harga tidak boleh membuka ulang notifikasi zona yang sama.
 function zoneKey(z, block, lo, hi) {
-  return `${z.chart_id || z.tf}|${z.tf}|${block}|${z.bias}|${lo}|${hi}`;
+  return `${z.chart_id || z.tf}|${z.tf}|${block}|${String(z.bias || '').toUpperCase()}`;
 }
 
 export function parseZones(data, now = Date.now()) {
@@ -269,7 +282,9 @@ export function parseZones(data, now = Date.now()) {
       const t = num(box && box.top), b = num(box && box.bottom);
       if (t === null || b === null || String(status || "").toUpperCase() !== "FRESH") continue;
       const lo = Math.min(t, b), hi = Math.max(t, b);
-      out.push({ key: zoneKey(z, block, lo, hi), tf, bias, block, lo, hi, chart_id: z.chart_id || null });
+      // Kunci pengumuman tidak memakai chart_id: ID chart bisa berubah saat EA restart/re-attach.
+      // Siklus zona baru dibedakan dari zona lama lewat masa tidak terlihat (grace period) di TickWatcher.
+      out.push({ key: zoneKey(z, block, lo, hi), announcementKey: `${tf}|${block}|${bias}`, tf, bias, block, lo, hi, chart_id: z.chart_id || null });
     }
   }
   return out;
@@ -340,6 +355,99 @@ export async function commitAndPush(env, db, stmts, fired, price, now = Date.now
   return { fired: fired.length, price, ...(await sendAll(env, db, subs.map((s) => s.endpoint))) };
 }
 
+
+// Alert pembentukan zona baru, terpisah dari alert harga menyentuh zona.
+export async function commitNewZoneAndPush(env, db, zones, now = Date.now()) {
+  if (!zones.length) return { announced: 0, subscribers: 0 };
+  const lines = zones.slice(0, 4).map(z => `${z.bias} ${z.tf} · ${z.block}`);
+  if (zones.length > 4) lines.push(`+${zones.length - 4} zona lain`);
+  const title = zones.length === 1
+    ? `NEW ZONE ${zones[0].bias} · ${zones[0].tf} ${zones[0].block}`
+    : `${zones.length} NEW ZONES · XAUUSD`;
+  const body = `Zona baru terbentuk pada XAUUSD.\n${lines.join("\n")}\nPantau area dan tunggu konfirmasi sebelum entry.`;
+  await db.prepare(
+    "INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts"
+  ).bind(title, body, `a1-new-zone-${now}`, now).run();
+  const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
+  if (!subs.length) return { announced: zones.length, subscribers: 0 };
+  return { announced: zones.length, ...(await sendAll(env, db, subs.map(s => s.endpoint))) };
+}
+
+
+/* ---------------- USD federal holiday reminder (H-1) ---------------- */
+const USD_HOLIDAY_TZ = "America/New_York";
+
+function nyDateParts(ms) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: USD_HOLIDAY_TZ, year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date(ms));
+  const out = {};
+  for (const p of parts) if (p.type !== "literal") out[p.type] = p.value;
+  return { year: +out.year, month: +out.month, day: +out.day, hour: +out.hour };
+}
+function isoDateUTC(d) {
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,"0")}-${String(d.getUTCDate()).padStart(2,"0")}`;
+}
+function nthWeekdayUTC(y,m,w,n) {
+  const first=new Date(Date.UTC(y,m,1));
+  return new Date(Date.UTC(y,m,1+((w-first.getUTCDay()+7)%7)+(n-1)*7));
+}
+function lastWeekdayUTC(y,m,w) {
+  const last=new Date(Date.UTC(y,m+1,0));
+  return new Date(Date.UTC(y,m,last.getUTCDate()-((last.getUTCDay()-w+7)%7)));
+}
+function observedFederalDate(d) {
+  if(d.getUTCDay()===6) return new Date(d.getTime()-86400000);
+  if(d.getUTCDay()===0) return new Date(d.getTime()+86400000);
+  return d;
+}
+function usFederalHolidays(y) {
+  const fixed=(m,d)=>new Date(Date.UTC(y,m,d));
+  const list=[
+    {name:"New Year's Day",date:fixed(0,1),observed:true},
+    {name:"Martin Luther King Jr. Day",date:nthWeekdayUTC(y,0,1,3)},
+    {name:"Washington's Birthday",date:nthWeekdayUTC(y,1,1,3)},
+    {name:"Memorial Day",date:lastWeekdayUTC(y,4,1)},
+    {name:"Juneteenth National Independence Day",date:fixed(5,19),observed:true},
+    {name:"Independence Day",date:fixed(6,4),observed:true},
+    {name:"Labor Day",date:nthWeekdayUTC(y,8,1,1)},
+    {name:"Columbus Day",date:nthWeekdayUTC(y,9,1,2)},
+    {name:"Veterans Day",date:fixed(10,11),observed:true},
+    {name:"Thanksgiving Day",date:nthWeekdayUTC(y,10,4,4)},
+    {name:"Christmas Day",date:fixed(11,25),observed:true}
+  ];
+  return list.map(h=>({name:h.name,date:isoDateUTC(h.observed?observedFederalDate(h.date):h.date)}));
+}
+export async function checkUsdHolidayNotification(env,db,now=Date.now()) {
+  const ny=nyDateParts(now);
+  if(ny.hour<9) return {skipped:"before-09:00-new-york"};
+  const tomorrow=new Date(Date.UTC(ny.year,ny.month-1,ny.day+1));
+  const targetDate=isoDateUTC(tomorrow);
+  let holiday=null;
+  for(const y of [tomorrow.getUTCFullYear()-1,tomorrow.getUTCFullYear(),tomorrow.getUTCFullYear()+1]) {
+    holiday=usFederalHolidays(y).find(h=>h.date===targetDate)||null;
+    if(holiday) break;
+  }
+  if(!holiday) return {skipped:"no-us-federal-holiday-tomorrow",targetDate};
+  const {results:subs}=await db.prepare("SELECT endpoint FROM push_subs").all();
+  if(!subs.length) return {skipped:"no-push-subscribers",holiday:holiday.name,targetDate};
+  const claim=await db.prepare(
+    "INSERT OR IGNORE INTO usd_holiday_push_state (holiday_key,sent_at) VALUES (?,?)"
+  ).bind(targetDate,now).run();
+  if(!claim.meta || claim.meta.changes!==1)
+    return {skipped:"already-sent",holiday:holiday.name,targetDate};
+  const title="USD HOLIDAY WATCH · BESOK";
+  const body=`${holiday.name} jatuh besok (${targetDate}, waktu AS). Yuk pelajari kembali materi di E-Book ZONA A1 sebelum trading. Aktivitas USD dapat lebih sepi; periksa spread dan jadwal XAUUSD broker.`;
+  const tag=`a1-usd-holiday-${targetDate}`;
+  await db.prepare(
+    "INSERT INTO push_last (id,title,body,tag,ts) VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,tag=excluded.tag,ts=excluded.ts"
+  ).bind(title,body,tag,now).run();
+  const result=await sendAll(env,db,subs.map(s=>s.endpoint));
+  console.log("USD HOLIDAY H-1 PUSH:",JSON.stringify({holiday:holiday.name,date:targetDate,subscribers:subs.length,...result}));
+  return {sent:true,holiday:holiday.name,targetDate,subscribers:subs.length,...result};
+}
+
 /* ---------------- cron: Exness WebSocket watchdog only ---------------- */
 
 export async function runPushAlerts(env) {
@@ -348,9 +456,14 @@ export async function runPushAlerts(env) {
   const db = getDb(env);
   if (!db) return { skipped: "no-db" };
   await ensureSchema(db);
+  const holidayReminder = await checkUsdHolidayNotification(env, db).catch((e) => {
+    console.log("USD HOLIDAY CRON ERROR:", e && e.message);
+    return { error: String((e && e.message) || e) };
+  });
   const watcher = await pingWatcher(env, "/ensure");
   return {
     via: "exness-websocket",
+    usdHoliday: holidayReminder,
     configured: Boolean(watcher && watcher.configured),
     connected: Boolean(watcher && watcher.connected),
     tickAgeSec: watcher ? watcher.tickAgeSec : null,

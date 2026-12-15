@@ -442,7 +442,14 @@ export class TickWatcher {
           "INSERT INTO zone_announcement_state (zone_key, symbol, announced_at, last_seen) VALUES (?, ?, ?, ?) " +
           "ON CONFLICT(zone_key) DO UPDATE SET symbol=excluded.symbol, announced_at=excluded.announced_at, last_seen=excluded.last_seen"
         ).bind(z.announcementKey, SYMBOL, now, now));
+<<<<<<< HEAD
       } else if (z.announcementKey) {
+=======
+      } else if (z.announcementKey && flush) {
+        // last_seen cukup diperbarui setiap FLUSH_MS (30 detik), bukan setiap
+        // reloadZones (5 detik). Ini mengurangi D1 writes tanpa mengubah
+        // deteksi zona baru atau grace period 180 detik.
+>>>>>>> 490812c (update index)
         stmts.push(db.prepare(
           "UPDATE zone_announcement_state SET last_seen=? WHERE symbol=? AND zone_key=?"
         ).bind(now, SYMBOL, z.announcementKey));

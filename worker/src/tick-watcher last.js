@@ -10,7 +10,7 @@
 //   EXN_SYMBOL (var, default XAUUSD — sesuaikan suffix akun: XAUUSDm untuk Standard)
 
 import {
-  getDb, ensureSchema, loadActiveZones, shouldFire, triggerStmt, seenStmt, commitAndPush,
+  getDb, ensureSchema, loadActiveZones, shouldFire, triggerStmt, seenStmt, commitAndPush, commitNewZoneAndPush,
   SYMBOL, STALE_AFTER_SEC,
 } from "./push-alerts.js";
 
@@ -163,6 +163,14 @@ export class TickWatcher {
     this.lastError = null;
     this.lastFire = null;
     this.lastPush = null;
+    // Diagnostik khusus siklus pengumuman zona baru (terpisah dari trigger harga).
+    this.zonesDetected = 0;
+    this.announcementKeys = 0;
+    this.alreadyAnnounced = 0;
+    this.newZonesPending = 0;
+    this.newZonePushResult = null;
+    this.newZoneLastError = null;
+    this.newZoneCheckedAt = 0;
     this.samples = [];
   }
 
@@ -221,6 +229,13 @@ export class TickWatcher {
       last_error: this.lastError,
       last_fire: this.lastFire,
       last_push: this.lastPush,
+      zones_detected: this.zonesDetected,
+      announcement_keys: this.announcementKeys,
+      already_announced: this.alreadyAnnounced,
+      new_zones_pending: this.newZonesPending,
+      new_zone_push_result: this.newZonePushResult,
+      new_zone_last_error: this.newZoneLastError,
+      new_zone_checked_at: this.newZoneCheckedAt || null,
       sample_messages: this.samples,
     };
   }
@@ -352,16 +367,86 @@ export class TickWatcher {
     this.zonesAt = now;
     this.zones = zones;
 
-    const { results } = await db.prepare("SELECT zone_key, triggered FROM zone_trigger_state WHERE symbol=?").bind(SYMBOL).all();
-    const rowKeys = new Set(results.map((r) => r.zone_key));
+    const { results } = await db.prepare("SELECT zone_key, triggered, trigger_price, triggered_at, last_seen FROM zone_trigger_state WHERE symbol=?").bind(SYMBOL).all();
+    const rowMap = new Map(results.map((r) => [r.zone_key, r]));
+    const rowKeys = new Set(rowMap.keys());
     this.triggered = new Set(results.filter((r) => r.triggered).map((r) => r.zone_key));
 
     const flush = now - this.lastFlush >= FLUSH_MS;
     const stmts = [];
+    const newZones = [];
+    // Pengumuman zona adalah siklus terpisah dari trigger harga.
+    const announcementKeys = [...new Set(zones.map((z) => z.announcementKey).filter(Boolean))];
+    const announcedRows = await db.prepare(
+      "SELECT zone_key, announced_at, last_seen FROM zone_announcement_state WHERE symbol=?"
+    ).bind(SYMBOL).all();
+    const announcedMap = new Map((announcedRows.results || []).map((r) => [r.zone_key, r]));
+    const announcedKeys = new Set(announcedMap.keys());
+    // Migrasikan key lama (chart_id|TF|BLOCK|BIAS) ke key stabil baru (TF|BLOCK|BIAS)
+    // tanpa menganggap zona aktif sebagai zona baru saat deploy versi ini.
+    for (const key of announcementKeys) {
+      if (announcedKeys.has(key)) continue;
+      const legacyKey = [...announcedKeys].find((oldKey) => oldKey.endsWith("|" + key));
+      if (legacyKey) {
+        const legacyRow = announcedMap.get(legacyKey);
+        stmts.push(db.prepare(
+          "UPDATE zone_announcement_state SET zone_key=? WHERE symbol=? AND zone_key=?"
+        ).bind(key, SYMBOL, legacyKey));
+        announcedMap.delete(legacyKey);
+        announcedMap.set(key, { ...legacyRow, zone_key: key });
+        announcedKeys.delete(legacyKey);
+        announcedKeys.add(key);
+      }
+    }
+    this.zonesDetected = zones.length;
+    this.announcementKeys = announcementKeys.length;
+    // Jangan hapus state saat snapshot kosong/sementara berubah. Zona dianggap benar-benar
+    // selesai hanya setelah tidak terlihat lebih lama dari STALE_AFTER_SEC (180 detik).
+    this.newZonesPending = 0;
+    this.newZoneCheckedAt = now;
+    const activeAnnouncementKeys = new Set(announcementKeys);
+    for (const [key, row] of announcedMap) {
+      if (!activeAnnouncementKeys.has(key)) {
+        const lastSeen = Number(row.last_seen || row.announced_at || 0);
+        if (lastSeen > 0 && now - lastSeen > STALE_AFTER_SEC * 1000) {
+          stmts.push(db.prepare("DELETE FROM zone_announcement_state WHERE symbol=? AND zone_key=?").bind(SYMBOL, key));
+          announcedKeys.delete(key);
+        }
+      }
+    }
+    this.alreadyAnnounced = announcementKeys.filter((key) => announcedKeys.has(key)).length;
     for (const z of zones) {
+      // Migrasi aman dari key versi lama yang masih menyertakan lo|hi.
+      // Jika zona pernah trigger dan catatannya masih aktif, bawa statusnya ke key stabil.
+      if (!rowKeys.has(z.key)) {
+        const legacyPrefix = z.key + "|";
+        const legacy = results
+          .filter((r) => r.zone_key.startsWith(legacyPrefix) && r.triggered && now - Number(r.last_seen || 0) <= STALE_AFTER_SEC * 1000)
+          .sort((a, b) => Number(b.triggered_at || 0) - Number(a.triggered_at || 0))[0];
+        if (legacy) {
+          stmts.push(db.prepare(
+            "INSERT OR IGNORE INTO zone_trigger_state (zone_key, symbol, triggered, trigger_price, triggered_at, last_seen) VALUES (?, ?, 1, ?, ?, ?)"
+          ).bind(z.key, SYMBOL, legacy.trigger_price, legacy.triggered_at, now));
+          rowKeys.add(z.key);
+          this.triggered.add(z.key);
+        }
+      }
       const isNew = !rowKeys.has(z.key) && !this.fresh.has(z.key);
       if (isNew) this.fresh.add(z.key);
       if (isNew || (flush && !this.triggered.has(z.key))) stmts.push(seenStmt(db, z, now));
+      if (z.announcementKey && !announcedKeys.has(z.announcementKey)) {
+        announcedKeys.add(z.announcementKey);
+        newZones.push(z);
+        this.newZonesPending++;
+        stmts.push(db.prepare(
+          "INSERT INTO zone_announcement_state (zone_key, symbol, announced_at, last_seen) VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT(zone_key) DO UPDATE SET symbol=excluded.symbol, announced_at=excluded.announced_at, last_seen=excluded.last_seen"
+        ).bind(z.announcementKey, SYMBOL, now, now));
+      } else if (z.announcementKey) {
+        stmts.push(db.prepare(
+          "UPDATE zone_announcement_state SET last_seen=? WHERE symbol=? AND zone_key=?"
+        ).bind(now, SYMBOL, z.announcementKey));
+      }
     }
     if (flush) {
       this.lastFlush = now;
@@ -371,6 +456,20 @@ export class TickWatcher {
       for (const z of zones) if (this.triggered.has(z.key)) stmts.push(seenStmt(db, z, now));
     }
     if (stmts.length) await db.batch(stmts);
+    if (newZones.length) {
+      try {
+        this.newZonePushResult = await commitNewZoneAndPush(this.env, db, newZones, now);
+        this.newZoneLastError = null;
+        this.lastPush = this.newZonePushResult;
+      } catch (e) {
+        this.newZoneLastError = String((e && e.message) || e);
+        this.lastError = "new-zone-push: " + this.newZoneLastError;
+        this.newZonePushResult = { announced: newZones.length, failed: true };
+        console.log("NEW ZONE PUSH ERROR:", this.lastError);
+      }
+    } else {
+      this.newZonePushResult = { announced: 0, skipped: "no-new-zones" };
+    }
   }
 
   async process(price) {

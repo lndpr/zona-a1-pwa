@@ -1,7 +1,12 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
+<<<<<<< HEAD
 import { handleSiteAnalytics } from "./site-analytics.js";
 import { handleIndicatorAccess, handleIndicatorEvent, handleIndicatorStats } from "./indicator-access.js";
+=======
+import { handleIndicatorAccess } from "./indicator-access.js";
+import { handleSiteAnalytics } from "./site-analytics.js";
+>>>>>>> 490812c (update index)
 export { SignalHub } from "./signal-hub.js";
 export { TickWatcher } from "./tick-watcher.js";
 
@@ -424,6 +429,18 @@ if (url.pathname === "/tick-watcher/ensure" && request.method === "POST") {
       error: String(e.message || e)
     }, 500);
   }
+}
+
+// Website analytics — page visits for zonaa1.matary.id
+if (url.pathname === "/api/site-visit" || url.pathname === "/api/site-visit-stats") {
+  const visitRes = await handleSiteAnalytics(request, env);
+  if (visitRes) return visitRes;
+}
+
+// Akses indikator ZONA A1 V1/V2 — verifikasi akun Exness via Partnership API
+if (url.pathname === "/api/indicator-access" || url.pathname === "/api/indicator-access-stats" || url.pathname === "/api/admin/partner-probe") {
+  const ia = await handleIndicatorAccess(request, env, ctx);
+  if (ia) return ia;
 }
 
 // ZONA SNAPSHOT API — data zona dari EA ke dashboard

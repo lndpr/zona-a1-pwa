@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 // indicator-access.js
 // Verifikasi nomor akun pada laporan Client Accounts Exness Partnership API.
 // API key/private key hanya dibaca dari Cloudflare Worker Secrets.
@@ -373,4 +374,309 @@ export async function handleIndicatorAccess(request, env, ctx) {
     track("error", visitorId, "");
     return reply({ ok: false, code: "verify_unavailable" }, 503);
   }
+=======
+// indicator-access.js — verifikasi nomor akun Exness untuk akses indikator ZONA A1 V1 & V2
+//
+// Alur: user input nomor akun -> Worker tanya Exness Partnership API ->
+//   (1) akun ada di daftar akun klien partner ZONA A1  (Client accounts report)
+//   (2) akun punya order tertutup dalam 7 hari terakhir (Client transactions report)
+// Kalau lolos dua-duanya, Worker balikin link indikator. Link TIDAK ada di HTML, hanya di secret Worker.
+//
+// Secret / var (wrangler secret put ...):
+//   EXN_PARTNER_API_KEY      API key dengan scope Partnership (Read-only cukup). Kalau kosong -> pakai EXN_API_KEY
+//   EXN_PARTNER_PRIVATE_KEY  private key key di atas.                           Kalau kosong -> pakai EXN_PRIVATE_KEY
+//   EXN_PARTNER_HOST         host API (default https://api.exness.com; ambil dari DNS widget Key Management)
+//   INDICATOR_V1_URL         link akses indikator ZONA A1 V1 (TradingView invite-only)
+//   INDICATOR_V2_URL         link akses indikator ZONA A1 V2
+//   ADMIN_SECRET             (sudah ada) dipakai untuk /api/admin/partner-probe
+
+const enc = new TextEncoder();
+const EMPTY_BODY_HASH = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"; // SHA-256 body kosong, base64url
+const PKCS8_PREFIX = Uint8Array.from([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+
+const ACTIVE_DAYS = 7;
+const PAGE = 500;
+const MAX_PAGES = 20;
+const CACHE_TTL = 300;          // daftar akun/aktivitas di-cache 5 menit (limit Exness 600 req / 60 dtk / partner)
+const RATE_MAX = 10;            // maks percobaan per IP per jam
+const RATE_WINDOW_MS = 3600 * 1000;
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Admin-Key",
+};
+const json = (o, status = 200) =>
+  new Response(JSON.stringify(o), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS } });
+
+/* ---------------- signing (Ed25519, sama persis dengan tick-watcher) ---------------- */
+
+const b64u = (bytes) => {
+  let s = "";
+  for (const x of bytes) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const hexToBytes = (h) => {
+  const out = new Uint8Array(h.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+  return out;
+};
+const creds = (env) => ({
+  key: env.EXN_PARTNER_API_KEY || env.EXN_API_KEY,
+  priv: env.EXN_PARTNER_PRIVATE_KEY || env.EXN_PRIVATE_KEY,
+});
+const host = (env) => String(env.EXN_PARTNER_HOST || "https://api.exness.com").replace(/\/+$/, "");
+
+let keyPromise = null;
+async function importKey(raw) {
+  raw = String(raw || "").trim();
+  let der;
+  if (raw.includes("BEGIN")) {
+    const b64 = raw.replace(/\\n/g, "\n").replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+    der = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  } else if (/^[0-9a-fA-F]{128}$/.test(raw) || /^[0-9a-fA-F]{64}$/.test(raw)) {
+    der = new Uint8Array(PKCS8_PREFIX.length + 32);
+    der.set(PKCS8_PREFIX);
+    der.set(hexToBytes(raw.slice(0, 64)), PKCS8_PREFIX.length);
+  } else {
+    throw new Error("EXN_PARTNER_PRIVATE_KEY format tidak dikenal");
+  }
+  try {
+    return await crypto.subtle.importKey("pkcs8", der, { name: "Ed25519" }, false, ["sign"]);
+  } catch {
+    return crypto.subtle.importKey("pkcs8", der, { name: "NODE-ED25519", namedCurve: "NODE-ED25519" }, false, ["sign"]);
+  }
+}
+
+async function signedGet(env, pathWithQuery) {
+  const { key, priv } = creds(env);
+  if (!key || !priv) throw new Error("Exness partner API key belum diset");
+  if (!keyPromise) keyPromise = importKey(priv).catch((e) => { keyPromise = null; throw e; });
+  const k = await keyPromise;
+  const ts = Date.now();
+  const bytes = enc.encode(JSON.stringify({
+    api_key: key, idempotency_key: "", timestamp: ts, sign_version: 1,
+    method: "GET", path: pathWithQuery, body_hash: EMPTY_BODY_HASH,
+  }));
+  const sig = await crypto.subtle.sign(k.algorithm.name, k, bytes);
+  const res = await fetch(host(env) + pathWithQuery, {
+    method: "GET",
+    headers: {
+      "EXN-API-KEY": key,
+      "EXN-IDEMPOTENCY-KEY": "",
+      "EXN-TIMESTAMP": String(ts),
+      "EXN-SIGN-VERSION": "1",
+      "EXN-DATA": b64u(bytes),
+      "EXN-SIGN": b64u(new Uint8Array(sig)),
+    },
+  });
+  const text = await res.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch { /* biarkan null */ }
+  if (!res.ok) {
+    const err = new Error(`Exness ${res.status}: ${(body && (body.error_message || body.message || body.code)) || text.slice(0, 120)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return body;
+}
+
+/* ---------------- baca laporan (paginasi) ---------------- */
+
+const rowsOf = (b) => (Array.isArray(b) ? b : Array.isArray(b && b.data) ? b.data : []);
+const acctOf = (r) => String(r.client_account ?? r.account ?? r.account_id ?? r.trading_account ?? r.login ?? "").replace(/\D/g, "");
+
+async function readAll(env, path, params) {
+  const out = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const q = new URLSearchParams({ ...params, limit: String(PAGE), offset: String(page * PAGE) });
+    const rows = rowsOf(await signedGet(env, `${path}?${q.toString()}`));
+    out.push(...rows);
+    if (rows.length < PAGE) break;
+  }
+  return out;
+}
+
+const ymd = (d) => d.toISOString().slice(0, 10);
+
+// Set akun milik partner + set akun yang trading dalam 7 hari. Di-cache supaya tidak membebani limit Exness.
+async function loadAccountSets(env, ctx) {
+  const cache = caches.default;
+  const ck = new Request("https://cache.zona-a1.internal/partner-account-sets");
+  const hit = await cache.match(ck);
+  if (hit) return hit.json();
+
+  const now = new Date();
+  const from = new Date(now.getTime() - ACTIVE_DAYS * 86400000);
+  const cutoff = from.getTime();
+
+  const accounts = await readAll(env, "/v1/partnership/reports/clients/accounts", {});
+  const orders = await readAll(env, "/v1/partnership/reports/orders", { date_from: ymd(from), date_to: ymd(now) });
+
+  const owned = new Set();
+  const active = new Set();
+  for (const r of accounts) {
+    const a = acctOf(r);
+    if (!a) continue;
+    owned.add(a);
+    // cadangan: kalau laporan akun memuat tanggal trade terakhir, pakai juga
+    const last = r.trade_ln ?? r.last_trade_date ?? r.last_trade ?? r.last_trade_at ?? null;
+    if (last && Date.parse(last) >= cutoff) active.add(a);
+  }
+  for (const r of orders) {
+    const a = acctOf(r);
+    if (a) active.add(a);
+  }
+
+  const sets = { owned: [...owned], active: [...active], at: now.toISOString() };
+  const res = new Response(JSON.stringify(sets), { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CACHE_TTL}` } });
+  ctx.waitUntil(cache.put(ck, res.clone()));
+  return sets;
+}
+
+/* ---------------- rate limit ---------------- */
+
+async function ensureIndicatorLog(env) {
+  if (!env.DB) return;
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS indicator_access_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT, account TEXT, result TEXT, ts INTEGER)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_indicator_access_log_ts ON indicator_access_log(ts)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_indicator_access_log_ip_ts ON indicator_access_log(ip, ts)"
+  ).run();
+}
+async function rateLimited(env, ip) {
+  if (!env.DB) return false;
+  await ensureIndicatorLog(env);
+  const since = Date.now() - RATE_WINDOW_MS;
+  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM indicator_access_log WHERE ip = ? AND ts > ?").bind(ip, since).first();
+  return (row && row.n) >= RATE_MAX;
+}
+async function logAttempt(env, ip, account, result) {
+  if (!env.DB) return;
+  try {
+    await ensureIndicatorLog(env);
+    // Tidak menyimpan nomor akun mentah; cukup penanda anonim untuk kebutuhan statistik.
+    const safeAccount = account ? ("***" + String(account).slice(-2)) : "";
+    await env.DB.prepare("INSERT INTO indicator_access_log (ip, account, result, ts) VALUES (?, ?, ?, ?)").bind(ip, safeAccount, result, Date.now()).run();
+  } catch { /* log best-effort agar kegagalan pencatatan tidak memblokir verifikasi */ }
+}
+
+async function indicatorAccessStats(env) {
+  if (!env.DB) return json({ ok: false, error: "database_unavailable" }, 503);
+  await ensureIndicatorLog(env);
+  const total = await env.DB.prepare(
+    "SELECT COUNT(*) AS total, SUM(CASE WHEN result='ok' THEN 1 ELSE 0 END) AS success, SUM(CASE WHEN result!='ok' THEN 1 ELSE 0 END) AS failed FROM indicator_access_log"
+  ).first();
+  const reasons = await env.DB.prepare(
+    "SELECT result AS reason, COUNT(*) AS count FROM indicator_access_log GROUP BY result ORDER BY count DESC"
+  ).all();
+  const daily = await env.DB.prepare(
+    "SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS total, SUM(CASE WHEN result='ok' THEN 1 ELSE 0 END) AS success, SUM(CASE WHEN result!='ok' THEN 1 ELSE 0 END) AS failed FROM indicator_access_log WHERE ts >= ? GROUP BY date(ts / 1000, 'unixepoch') ORDER BY day ASC"
+  ).bind(Date.now() - 6 * 86400000).all();
+  const t = Number(total && total.total || 0);
+  const ok = Number(total && total.success || 0);
+  return json({
+    ok: true,
+    total: t,
+    success: ok,
+    failed: Number(total && total.failed || 0),
+    success_rate: t ? Math.round(ok * 1000 / t) / 10 : 0,
+    reasons: (reasons.results || []).map(x => ({ reason: x.reason, count: Number(x.count || 0) })),
+    daily: (daily.results || []).map(x => ({ day: x.day, total: Number(x.total || 0), success: Number(x.success || 0), failed: Number(x.failed || 0) })),
+    updated_at: new Date().toISOString()
+  });
+}
+
+/* ---------------- handler ---------------- */
+
+export async function handleIndicatorAccess(request, env, ctx) {
+  const url = new URL(request.url);
+  const isAccess = url.pathname === "/api/indicator-access";
+  const isStats = url.pathname === "/api/indicator-access-stats";
+  const isProbe = url.pathname === "/api/admin/partner-probe";
+  if (!isAccess && !isStats && !isProbe) return null;
+
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  if (isStats) {
+    if (request.method !== "GET") return json({ ok: false, error: "method_not_allowed" }, 405);
+    return indicatorAccessStats(env);
+  }
+
+  // Diagnostik admin: lihat NAMA field asli dari Exness (bukan datanya) supaya mapping bisa dicek.
+  if (isProbe) {
+    const k = request.headers.get("X-Admin-Key");
+    if (!env.ADMIN_SECRET || k !== env.ADMIN_SECRET) return json({ ok: false, error: "unauthorized" }, 401);
+    try {
+      const to = new Date();
+      const from = new Date(to.getTime() - ACTIVE_DAYS * 86400000);
+      const acc = rowsOf(await signedGet(env, "/v1/partnership/reports/clients/accounts?limit=3&offset=0"));
+      const ord = rowsOf(await signedGet(env, `/v1/partnership/reports/orders?limit=3&offset=0&date_from=${ymd(from)}&date_to=${ymd(to)}`));
+      return json({
+        ok: true,
+        accounts_fields: acc[0] ? Object.keys(acc[0]) : [],
+        accounts_sample_account: acc[0] ? acctOf(acc[0]) : null,
+        orders_fields: ord[0] ? Object.keys(ord[0]) : [],
+        orders_sample_account: ord[0] ? acctOf(ord[0]) : null,
+        note: "sample_account kosong = nama field akun belum dikenali parser; kirim daftar fields ke dev.",
+      });
+    } catch (e) {
+      return json({ ok: false, error: String(e.message || e) }, 502);
+    }
+  }
+
+  if (request.method !== "POST") return json({ ok: false, error: "method_not_allowed" }, 405);
+
+  let body = {};
+  try { body = await request.json(); } catch { /* body kosong */ }
+  const account = String(body.account || "").replace(/\s+/g, "");
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!/^\d{6,12}$/.test(account)) {
+    await logAttempt(env, ip, "", "invalid_format");
+    return json({ ok: false, code: "invalid_format", message: "Kode harus berupa angka (6–12 digit)." }, 400);
+  }
+
+  if (await rateLimited(env, ip)) {
+    await logAttempt(env, ip, account, "rate_limited");
+    return json({ ok: false, code: "rate_limited", message: "Terlalu banyak percobaan. Coba lagi sekitar 1 jam lagi." }, 429);
+  }
+
+  let sets;
+  try {
+    sets = await loadAccountSets(env, ctx);
+  } catch (e) {
+    await logAttempt(env, ip, account, "api_error");
+    return json({ ok: false, code: "verify_unavailable", message: "Verifikasi sedang tidak tersedia. Coba lagi beberapa menit lagi." }, 503);
+  }
+
+  if (!sets.owned.includes(account)) {
+    await logAttempt(env, ip, account, "not_linked");
+    return json({
+      ok: false,
+      code: "not_linked",
+      message: "Kode ini belum terdaftar lewat tautan partner ZONA A1, jadi belum bisa diverifikasi.",
+    }, 200);
+  }
+  if (!sets.active.includes(account)) {
+    await logAttempt(env, ip, account, "inactive");
+    return json({
+      ok: false,
+      code: "inactive",
+      message: `Kode terdaftar, tapi belum ada aktivitas trading dalam ${ACTIVE_DAYS} hari terakhir. Data Exness bisa tertunda; coba lagi setelah ada trade yang ditutup.`,
+    }, 200);
+  }
+
+  await logAttempt(env, ip, account, "ok");
+  return json({
+    ok: true,
+    checked_at: sets.at,
+    links: [
+      { id: "v1", name: "ZONA A1 V1", url: env.INDICATOR_V1_URL || null },
+      { id: "v2", name: "ZONA A1 V2", url: env.INDICATOR_V2_URL || null },
+    ],
+  });
+>>>>>>> 490812c (update index)
 }
