@@ -43,7 +43,9 @@
 .maa-canvas{display:block;width:100%;touch-action:pan-y}
 .maa-readout{font:11px ui-monospace,monospace;color:#9db8c6;padding:8px 10px;
   border-top:1px solid rgba(90,135,158,.16);min-height:32px;line-height:1.5}
-.maa-panel{display:grid;gap:10px;margin-top:12px}
+.maa-panel{display:grid;gap:10px;margin-top:12px;transition:opacity .45s ease}
+/* Panel meredup selama animasi drawing, muncul penuh di akhir fase 4 */
+.maa-panel.is-drawing{opacity:.35}
 .maa-card{border:1px solid var(--maa-line);border-radius:12px;padding:12px;
   background:rgba(255,255,255,.03);font-size:13px;line-height:1.55}
 .maa-card p{margin:6px 0 0;color:#c4d8e4}
@@ -79,3 +81,13 @@
 @media(prefers-reduced-motion:reduce){
   .maa *{transition:none!important;animation:none!important}
 }
+.maa-conf li{display:grid;grid-template-columns:1fr auto;gap:2px 10px}
+.maa-conf li span:last-child{grid-column:1/-1;color:var(--maa-muted);font-size:12px}
+.maa-bull{color:#8ff0c6!important;font-weight:800}
+.maa-bear{color:#ff9aa5!important;font-weight:800}
+.maa-netral{color:#ffd98a!important;font-weight:800}
+.maa-tech{list-style:none;margin:8px 0 0;padding:0}
+.maa-tech li{display:grid;gap:2px;border-top:1px solid rgba(90,135,158,.14);padding:8px 0}
+.maa-tech li>span:first-child{font-size:11px;letter-spacing:.4px;color:var(--maa-muted);text-transform:uppercase}
+.maa-tech li b{font:700 13px ui-monospace,monospace;color:var(--maa-text);overflow-wrap:anywhere}
+.maa-tech li>span:last-child{font-size:12px;color:#c4d8e4;line-height:1.5}

@@ -95,6 +95,29 @@ async function ensureTable(db) {
       'CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_t ON candles (symbol, tf, t DESC)'
     ),
   ]);
+  // Self-migration: tabel candles lama bisa sudah ada dengan skema lebih tua
+  // (mis. tanpa updated_at) — CREATE IF NOT EXISTS tidak mengubahnya, lalu
+  // query gagal "no such column". Tambahkan kolom yang kurang di tempat.
+  const { results } = await db.prepare('PRAGMA table_info(candles)').all();
+  const existing = new Set((results || []).map((r) => r.name));
+  const expected = {
+    symbol: 'TEXT', tf: 'TEXT', t: 'INTEGER',
+    o: 'REAL', h: 'REAL', l: 'REAL', c: 'REAL',
+    updated_at: 'INTEGER DEFAULT 0',
+  };
+  for (const [col, type] of Object.entries(expected)) {
+    if (!existing.has(col)) {
+      await db.prepare(`ALTER TABLE candles ADD COLUMN ${col} ${type}`).run();
+    }
+  }
+  // Upsert ON CONFLICT (symbol, tf, t) butuh unique index/PK itu; tabel lama
+  // mungkin belum punya. Kalau gagal karena duplikat lama, GET tetap jalan —
+  // POST akan melaporkan errornya apa adanya.
+  try {
+    await db
+      .prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_candles_unique ON candles (symbol, tf, t)')
+      .run();
+  } catch (_) { /* abaikan: lihat komentar di atas */ }
 }
 
 // Validasi satu candle. Mengembalikan {t,o,h,l,c} ternormalisasi atau

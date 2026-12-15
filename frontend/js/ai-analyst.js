@@ -343,6 +343,286 @@
     };
   }
 
+
+  /* ================= analisa teknikal tambahan (deskriptif) =================
+     Semua di bawah ini bacaan deskriptif untuk edukasi/konfluensi.
+     Bukan sinyal, bukan probabilitas menang (backtest pola utama negatif). */
+
+  function median(arr) {
+    var v = arr.filter(isNum).slice().sort(function (a, b) { return a - b; });
+    if (!v.length) return null;
+    var m = Math.floor(v.length / 2);
+    return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+  }
+
+  /* Bollinger Bands 20, 2 sigma (populasi). */
+  function bollinger(candles, period, mult) {
+    period = period || 20; mult = mult || 2;
+    var n = candles.length;
+    var upper = new Array(n).fill(null), mid = new Array(n).fill(null), lower = new Array(n).fill(null);
+    var bandwidths = [];
+    for (var i = period - 1; i < n; i++) {
+      var sum = 0, j;
+      for (j = i - period + 1; j <= i; j++) sum += candles[j].c;
+      var mean = sum / period, sq = 0;
+      for (j = i - period + 1; j <= i; j++) sq += Math.pow(candles[j].c - mean, 2);
+      var sd = Math.sqrt(sq / period);
+      mid[i] = mean; upper[i] = mean + mult * sd; lower[i] = mean - mult * sd;
+      if (mean > 0) bandwidths.push((upper[i] - lower[i]) / mean);
+    }
+    var li = n - 1, price = n ? candles[li].c : null;
+    var percentB = (upper[li] != null && upper[li] > lower[li])
+      ? (price - lower[li]) / (upper[li] - lower[li]) : null;
+    var bw = bandwidths.length ? bandwidths[bandwidths.length - 1] : null;
+    var bwMedian = median(bandwidths.slice(-100));
+    var state = 'normal';
+    if (bw != null && bwMedian > 0) {
+      if (bw < 0.8 * bwMedian) state = 'squeeze';
+      else if (bw > 1.2 * bwMedian) state = 'ekspansi';
+    }
+    return {
+      upper: upper, mid: mid, lower: lower,
+      upperVal: upper[li], midVal: mid[li], lowerVal: lower[li],
+      percentB: percentB, bandwidth: bw, bandwidthMedian: bwMedian, state: state
+    };
+  }
+
+  /* MACD 12,26,9 dari close. */
+  function macd(closes) {
+    var fast = ema(closes, 12), slow = ema(closes, 26);
+    var n = closes.length, line = new Array(n).fill(null);
+    var seg = [], segIdx = [];
+    for (var i = 0; i < n; i++) {
+      if (fast[i] != null && slow[i] != null) {
+        line[i] = fast[i] - slow[i]; seg.push(line[i]); segIdx.push(i);
+      }
+    }
+    var sigSeg = ema(seg, 9);
+    var signal = new Array(n).fill(null), hist = new Array(n).fill(null);
+    segIdx.forEach(function (idx, k) {
+      if (sigSeg[k] != null) { signal[idx] = sigSeg[k]; hist[idx] = line[idx] - signal[idx]; }
+    });
+    var li = n - 1;
+    var crossBarsAgo = null, crossType = null;
+    for (var j = li; j > 0; j--) {
+      if (hist[j] == null || hist[j - 1] == null) continue;
+      if (hist[j - 1] <= 0 && hist[j] > 0) { crossBarsAgo = li - j; crossType = 'bullish'; break; }
+      if (hist[j - 1] >= 0 && hist[j] < 0) { crossBarsAgo = li - j; crossType = 'bearish'; break; }
+    }
+    var h = hist[li], hp = li > 0 ? hist[li - 1] : null;
+    return {
+      line: line, signal: signal, hist: hist,
+      macdVal: line[li], signalVal: signal[li], histVal: h,
+      // Bias tren: MACD+signal di atas nol = bullish (histogram kecil negatif
+      // di tren naik stabil = momentum melemah, bukan bearish). Di sekitar nol,
+      // pakai tanda histogram.
+      bias: (line[li] == null || signal[li] == null) ? 'Netral'
+        : (line[li] > 0 && signal[li] > 0) ? 'Bullish'
+        : (line[li] < 0 && signal[li] < 0) ? 'Bearish'
+        : (h > 0 ? 'Bullish' : h < 0 ? 'Bearish' : 'Netral'),
+      crossBarsAgo: crossBarsAgo, crossType: crossType,
+      histExpanding: (h != null && hp != null) ? Math.abs(h) > Math.abs(hp) : null
+    };
+  }
+
+  /* Fibonacci retracement dari leg swing terakhir (dua titik zigzag terakhir). */
+  var FIBO_RATIOS = [0.236, 0.382, 0.5, 0.618, 0.786];
+  function fibonacci(swings, price) {
+    if (!swings || swings.length < 2) return null;
+    var from = swings[swings.length - 2], to = swings[swings.length - 1];
+    if (from.price === to.price) return null;
+    var direction = to.price > from.price ? 'naik' : 'turun';
+    var levels = FIBO_RATIOS.map(function (r) {
+      return { ratio: r, price: to.price - r * (to.price - from.price) };
+    });
+    var nearest = null;
+    levels.forEach(function (lv) {
+      if (!nearest || Math.abs(lv.price - price) < Math.abs(nearest.price - price)) nearest = lv;
+    });
+    return { from: from, to: to, direction: direction, levels: levels, nearest: nearest };
+  }
+
+  /* Fair Value Gap: celah 3 candle yang belum terisi penuh.
+     Bullish: low[i] > high[i-2]; terisi bila harga kemudian turun <= batas bawah.
+     Bearish: high[i] < low[i-2]; terisi bila harga kemudian naik >= batas atas. */
+  function detectFVG(candles) {
+    var bull = null, bear = null;
+    for (var i = 2; i < candles.length; i++) {
+      var c = candles[i], a = candles[i - 2];
+      if (c.l > a.h) {
+        var filledB = false;
+        for (var j = i + 1; j < candles.length; j++) if (candles[j].l <= a.h) { filledB = true; break; }
+        if (!filledB) bull = { type: 'bullish', top: c.l, bottom: a.h, startI: i - 1, i: i, t: candles[i - 1].t };
+      }
+      if (c.h < a.l) {
+        var filledS = false;
+        for (var k = i + 1; k < candles.length; k++) if (candles[k].h >= a.l) { filledS = true; break; }
+        if (!filledS) bear = { type: 'bearish', top: a.l, bottom: c.h, startI: i - 1, i: i, t: candles[i - 1].t };
+      }
+    }
+    return { bullish: bull, bearish: bear };
+  }
+
+  /* Order Block: candle berlawanan arah terakhir sebelum break struktur
+     (close menembus swing high/low sebelumnya) yang paling baru. */
+  function detectOrderBlock(candles, swings) {
+    var n = candles.length;
+    for (var i = n - 1; i >= Math.max(20, n - 90); i--) {
+      var prevHigh = null, prevLow = null;
+      swings.forEach(function (sw) {
+        if (sw.i >= i - 1) return;
+        if (sw.type === 'H' && (!prevHigh || sw.i > prevHigh.i)) prevHigh = sw;
+        if (sw.type === 'L' && (!prevLow || sw.i > prevLow.i)) prevLow = sw;
+      });
+      var bullBreak = prevHigh && candles[i].c > prevHigh.price && candles[i - 1].c <= prevHigh.price;
+      var bearBreak = prevLow && candles[i].c < prevLow.price && candles[i - 1].c >= prevLow.price;
+      if (!bullBreak && !bearBreak) continue;
+      for (var j = i - 1; j >= Math.max(0, i - 12); j--) {
+        var cd = candles[j];
+        if (bullBreak && cd.c < cd.o) {
+          return { type: 'bullish', top: cd.h, bottom: cd.l, i: j, t: cd.t, breakI: i, breakLevel: prevHigh.price };
+        }
+        if (bearBreak && cd.c > cd.o) {
+          return { type: 'bearish', top: cd.h, bottom: cd.l, i: j, t: cd.t, breakI: i, breakLevel: prevLow.price };
+        }
+      }
+      return null; // break ada tapi tidak ada candle berlawanan dalam 12 bar
+    }
+    return null;
+  }
+
+  /* Liquidity sweep: wick menembus swing high/low sebelumnya lalu close
+     kembali ke dalam, dalam 30 bar terakhir. */
+  function liquiditySweep(candles, swings) {
+    var n = candles.length, found = null;
+    for (var i = Math.max(1, n - 30); i < n; i++) {
+      var priorH = null, priorL = null;
+      swings.forEach(function (sw) {
+        if (sw.i >= i - 2) return;
+        if (sw.type === 'H' && (!priorH || sw.i > priorH.i)) priorH = sw;
+        if (sw.type === 'L' && (!priorL || sw.i > priorL.i)) priorL = sw;
+      });
+      var c = candles[i];
+      if (priorH && c.h > priorH.price && c.c < priorH.price) {
+        found = { type: 'atas', bias: 'Bearish', i: i, t: c.t, level: priorH.price };
+      } else if (priorL && c.l < priorL.price && c.c > priorL.price) {
+        found = { type: 'bawah', bias: 'Bullish', i: i, t: c.t, level: priorL.price };
+      }
+    }
+    return found;
+  }
+
+  /* Pola candlestick di ~12 bar terakhir. */
+  function candlePatterns(candles, count) {
+    count = count || 12;
+    var out = [], n = candles.length;
+    for (var i = Math.max(1, n - count); i < n; i++) {
+      var c = candles[i], p = candles[i - 1];
+      var body = Math.abs(c.c - c.o), range = c.h - c.l;
+      var upperWick = c.h - Math.max(c.o, c.c), lowerWick = Math.min(c.o, c.c) - c.l;
+      var prevBody = Math.abs(p.c - p.o);
+      if (p.c < p.o && c.c > c.o && c.c >= p.o && c.o <= p.c && body > prevBody) {
+        out.push({ i: i, t: c.t, name: 'Bullish Engulfing', bias: 'Bullish' });
+      } else if (p.c > p.o && c.c < c.o && c.c <= p.o && c.o >= p.c && body > prevBody) {
+        out.push({ i: i, t: c.t, name: 'Bearish Engulfing', bias: 'Bearish' });
+      }
+      if (range > 0 && body > 0 && lowerWick >= 2 * body && upperWick <= 0.6 * body) {
+        out.push({ i: i, t: c.t, name: 'Pin Bar Bullish (hammer)', bias: 'Bullish' });
+      } else if (range > 0 && body > 0 && upperWick >= 2 * body && lowerWick <= 0.6 * body) {
+        out.push({ i: i, t: c.t, name: 'Pin Bar Bearish (shooting star)', bias: 'Bearish' });
+      }
+      if (range > 0 && body <= 0.1 * range) {
+        out.push({ i: i, t: c.t, name: 'Doji', bias: 'Netral' });
+      }
+      if (c.h <= p.h && c.l >= p.l) {
+        out.push({ i: i, t: c.t, name: 'Inside Bar', bias: 'Netral' });
+      }
+    }
+    // Doji/inside bar bisa sangat sering di market datar: batasi netral
+    // ke 3 terakhir agar pola berarah tidak tenggelam.
+    var directional = out.filter(function (cp) { return cp.bias !== 'Netral'; });
+    var neutral = out.filter(function (cp) { return cp.bias === 'Netral'; }).slice(-3);
+    return directional.concat(neutral)
+      .sort(function (a, b) { return a.i - b.i; }).slice(-8);
+  }
+
+  /* Struktur swing: HH/HL bullish, LH/LL bearish, selain itu campuran. */
+  function swingStructure(swings) {
+    var highs = swings.filter(function (s) { return s.type === 'H'; });
+    var lows = swings.filter(function (s) { return s.type === 'L'; });
+    if (highs.length < 2 || lows.length < 2) return { bias: 'Netral', label: 'swing belum cukup' };
+    var hh = highs[highs.length - 1].price > highs[highs.length - 2].price;
+    var hl = lows[lows.length - 1].price > lows[lows.length - 2].price;
+    var lh = highs[highs.length - 1].price < highs[highs.length - 2].price;
+    var ll = lows[lows.length - 1].price < lows[lows.length - 2].price;
+    if (hh && hl) return { bias: 'Bullish', label: 'HH + HL' };
+    if (lh && ll) return { bias: 'Bearish', label: 'LH + LL' };
+    return { bias: 'Netral', label: (hh ? 'HH' : lh ? 'LH' : 'high datar') + ' + ' + (hl ? 'HL' : ll ? 'LL' : 'low datar') };
+  }
+
+  /* Rezim volatilitas ATR vs median ATR 100 bar terakhir. */
+  function volatilityRegime(atrArr, atrVal) {
+    var med = median((atrArr || []).slice(-100));
+    if (!(med > 0) || !(atrVal > 0)) return { regime: 'normal', ratio: null, median: med };
+    var ratio = atrVal / med;
+    return {
+      regime: ratio < 0.75 ? 'rendah' : ratio > 1.3 ? 'tinggi' : 'normal',
+      ratio: ratio, median: med
+    };
+  }
+
+  /* Papan konfluensi deskriptif. zona opsional (output zona-chart-engine). */
+  function buildConfluence(a, zona) {
+    if (!a || !a.ok) return { rows: [], bullish: 0, bearish: 0, netral: 0 };
+    var rows = [];
+    rows.push({
+      label: 'Tren EMA',
+      bias: a.trend === 'naik' ? 'Bullish' : a.trend === 'turun' ? 'Bearish' : 'Netral',
+      value: 'EMA20 ' + fmt(a.ema20Val) + ' vs EMA50 ' + fmt(a.ema50Val) + ', harga ' + fmt(a.price)
+    });
+    rows.push({ label: 'Struktur swing', bias: a.structure.bias, value: a.structure.label });
+    rows.push({
+      label: 'RSI14',
+      bias: a.rsi == null ? 'Netral' : a.rsi > 55 ? 'Bullish' : a.rsi < 45 ? 'Bearish' : 'Netral',
+      value: fmt(a.rsi, 1) + (a.rsi >= 70 ? ' (overbought)' : a.rsi <= 30 ? ' (oversold)' : '')
+    });
+    rows.push({
+      label: 'MACD',
+      bias: a.macd ? a.macd.bias : 'Netral',
+      value: a.macd && a.macd.histVal != null ? 'histogram ' + fmt(a.macd.histVal) : '-'
+    });
+    var pb = a.bollinger ? a.bollinger.percentB : null;
+    rows.push({
+      label: 'Posisi Bollinger %B',
+      bias: pb == null ? 'Netral' : pb > 0.55 ? 'Bullish' : pb < 0.45 ? 'Bearish' : 'Netral',
+      value: pb == null ? '-' : fmt(pb, 2)
+    });
+    rows.push({
+      label: 'Pola utama',
+      bias: a.top && a.top.bias === 'BUY' ? 'Bullish' : a.top && a.top.bias === 'SELL' ? 'Bearish' : 'Netral',
+      value: a.top ? a.top.name + ' (skor bentuk ' + a.top.score + ')' : 'tidak ada pola'
+    });
+    if (zona) {
+      rows.push({
+        label: 'Bias zona BR1/BR2',
+        bias: zona.bias === 1 ? 'Bullish' : zona.bias === -1 ? 'Bearish' : 'Netral',
+        value: zona.biasLabel + ' • aksi ' + zona.nextAction
+      });
+    }
+    rows.push({
+      label: 'Divergensi RSI',
+      bias: a.divergence ? (a.divergence.type === 'bullish' ? 'Bullish' : 'Bearish') : 'Netral',
+      value: a.divergence ? a.divergence.label : 'tidak ada'
+    });
+    var counts = { bullish: 0, bearish: 0, netral: 0 };
+    rows.forEach(function (r) {
+      if (r.bias === 'Bullish') counts.bullish++;
+      else if (r.bias === 'Bearish') counts.bearish++;
+      else counts.netral++;
+    });
+    return { rows: rows, bullish: counts.bullish, bearish: counts.bearish, netral: counts.netral };
+  }
+
   /* Analisa utama. candles: [{t(epoch ms),o,h,l,c}] urut naik. */
   function analyze(candles, opts) {
     opts = opts || {};
@@ -364,12 +644,25 @@
     result.trend = trendUp ? 'naik' : (trendDown ? 'turun' : 'sideways');
     result.ema20 = ema20; result.ema50 = ema50; result.atrArr = atrArr; result.rsiArr = rsiArr;
     result.atr = atrVal; result.rsi = lastNonNull(rsiArr); result.price = price;
+    result.ema20Val = e20; result.ema50Val = e50;
 
     var deviation = (opts.zigzagAtrMult || 1.1) * atrVal;
     result.deviation = deviation;
     result.swings = zigzag(candles, deviation);
     result.sr = srClusters(result.swings, atrVal, price);
     result.divergence = detectDivergence(candles, result.swings, rsiArr);
+    // Suite teknikal tambahan (deskriptif, bukan sinyal).
+    result.bollinger = bollinger(candles, 20, 2);
+    result.macd = macd(closes);
+    result.fibo = fibonacci(result.swings, price);
+    result.smc = {
+      fvg: detectFVG(candles),
+      orderBlock: detectOrderBlock(candles, result.swings),
+      sweep: liquiditySweep(candles, result.swings)
+    };
+    result.candlePatterns = candlePatterns(candles, 12);
+    result.structure = swingStructure(result.swings);
+    result.volatility = volatilityRegime(atrArr, atrVal);
 
     var patterns = detectLinePatterns(candles, result.swings, atrVal, trendUp)
       .concat(detectWolfe(result.swings, atrVal, lastI));
@@ -441,11 +734,17 @@
       tf: opts.tf || 'M30',
       candles: [],
       analysis: null,
-      layers: { pola: true, swing: true, ema: true, rsi: true, sr: true, zona: true },
+      layers: { pola: true, zona: true, swing: true, ema: true, rsi: true, sr: true, fibo: true, smc: true, bb: false, macd: false },
       zona: null,
       hoverI: null,
+      anim: null,
       sourceLabel: opts.sourceLabel || '',
-      busy: false
+      busy: false,
+      // true HANYA bila candle terakhir datang dari endpoint live dan
+      // tidak basi. Gerbang pencatatan paper trade: data demo/basi
+      // tidak boleh pernah tercatat sebagai performa.
+      dataLive: false,
+      paperKeys: {}
     };
 
     root.innerHTML = '';
@@ -474,21 +773,22 @@
     var layerGroup = el('div', 'maa-group maa-layers');
     layerGroup.setAttribute('role', 'group');
     layerGroup.setAttribute('aria-label', 'Layer chart');
-    [['pola', 'Pola'], ['zona', 'BR1/BR2'], ['swing', 'Swing'], ['ema', 'EMA'], ['rsi', 'RSI'], ['sr', 'S/R']].forEach(function (pair) {
-      var b = el('button', 'maa-btn maa-toggle is-active', pair[1]);
+    [['pola', 'Pola'], ['zona', 'BR1/BR2'], ['swing', 'Swing'], ['ema', 'EMA'], ['rsi', 'RSI'], ['sr', 'S/R'], ['fibo', 'Fibo'], ['smc', 'SMC'], ['bb', 'BB'], ['macd', 'MACD']].forEach(function (pair) {
+      var on = !!state.layers[pair[0]];
+      var b = el('button', 'maa-btn maa-toggle' + (on ? ' is-active' : ''), pair[1]);
       b.type = 'button';
-      b.setAttribute('aria-pressed', 'true');
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
       b.addEventListener('click', function () {
         state.layers[pair[0]] = !state.layers[pair[0]];
         b.classList.toggle('is-active', state.layers[pair[0]]);
         b.setAttribute('aria-pressed', state.layers[pair[0]] ? 'true' : 'false');
-        draw();
+        draw(state.anim ? state.anim.progress : 1);
       });
       layerGroup.appendChild(b);
     });
     var analyzeBtn = el('button', 'maa-btn maa-analyze', 'Analisa AI');
     analyzeBtn.type = 'button';
-    analyzeBtn.addEventListener('click', function () { runAnalysis(true); });
+    analyzeBtn.addEventListener('click', function () { runAnalysis(true, true); });
     controls.appendChild(tfGroup); controls.appendChild(layerGroup); controls.appendChild(analyzeBtn);
 
     var stepsBox = el('ol', 'maa-steps');
@@ -561,6 +861,7 @@
           // Jujur soal kebasian: percaya flag stale server, dan cek sendiri
           // umur candle terakhir (> 2x timeframe = basi) sebagai pengaman.
           var isStale = !!(data && data.stale) || (Date.now() - latestT > 2 * tfMs);
+          state.dataLive = !isStale;
           if (isStale) {
             setSource('DATA LIVE BASI — candle terakhir ' + fmtTime(latestT) + ' WIB ' +
               '(umur ~' + fmtAge(Date.now() - latestT) + '). EA/chart mungkin mati atau ' +
@@ -572,15 +873,18 @@
           }
           return candles;
         }).catch(function () {
+          state.dataLive = false;
           setSource('DATA DEMO HISTORIS — endpoint candle belum tersedia / gagal dimuat. Bukan harga live.', true);
           return demoCandles(tf);
         });
       }
+      state.dataLive = false;
       return Promise.resolve(demoCandles(tf));
     }
 
     function setTf(tf) {
-      if (state.busy) return;
+      if (state.anim) cancelAnimation();
+      else if (state.busy) return;
       state.tf = tf;
       badge.textContent = state.symbol + ' • ' + tf;
       tfGroup.querySelectorAll('button').forEach(function (b) {
@@ -594,26 +898,142 @@
       });
     }
 
-    function runAnalysis(animate) {
-      if (state.busy) return Promise.resolve();
+    /* ---- animasi "drawing": garis digambar stroke-by-stroke ----
+       Hanya untuk klik Analisa AI / api.analyze(). Ganti TF, auto-refresh,
+       toggle layer, hover, resize = keadaan akhir langsung, tanpa replay.
+       prefers-reduced-motion atau opts.animate=false -> langsung final. */
+    function reducedMotion() {
+      try {
+        return !!(global.matchMedia &&
+          global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      } catch (e) { return false; }
+    }
+    function cancelAnimation() {
+      var anim = state.anim;
+      if (!anim) return;
+      state.anim = null;
+      if (anim.safety) clearTimeout(anim.safety);
+      if (anim.rafId != null) {
+        if (typeof global.cancelAnimationFrame === 'function') global.cancelAnimationFrame(anim.rafId);
+        else clearTimeout(anim.rafId);
+      }
+      panel.classList.remove('is-drawing');
+      state.busy = false;
+      analyzeBtn.disabled = false;
+      if (anim.resolve) anim.resolve();
+    }
+    function markSteps(progress) {
+      var items = stepsBox.querySelectorAll('li');
+      var current = Math.min(3, Math.floor(progress * 4));
+      items.forEach(function (li, idx) {
+        li.className = progress >= 1 || idx < current ? 'is-done'
+          : idx === current ? 'is-running' : '';
+      });
+    }
+    /* Pencatatan paper trade ke /api/ai-performance/record (Performa
+       Analis AI di Trade Performance). Fire-and-forget: kegagalan tidak
+       pernah mengganggu chart. Syarat ketat:
+       - hanya data LIVE segar (state.dataLive) — demo/basi tidak dicatat;
+       - hanya bila analisa menghasilkan trade idea + pola utama;
+       - sekali per ide berbeda per sesi mount (dedupe di memori) agar
+         auto-refresh 60 detik tidak spam; server juga menegakkan satu
+         posisi terbuka per tf + cooldown.
+       Matikan via opts.paperRecord=false; endpoint override via
+       opts.paperUrl (default: apiUrl /api/candles -> .../record). */
+    function maybeRecordPaper() {
+      try {
+        if (opts.paperRecord === false || opts.demoOnly || !state.dataLive) return;
+        if (typeof fetch !== 'function') return;
+        var a = state.analysis;
+        if (!a || !a.trade || !a.top) return;
+        var url = opts.paperUrl || null;
+        if (!url && opts.apiUrl) {
+          url = String(opts.apiUrl).replace(/\/api\/candles.*$/, '/api/ai-performance/record');
+          if (url === String(opts.apiUrl)) return; // apiUrl tak dikenal, jangan tebak
+        }
+        if (!url) return;
+        var t = a.trade;
+        var key = state.symbol + '|' + state.tf + '|' + a.top.name + '|' +
+          t.bias + '|' + Math.round(t.entry * 100) / 100;
+        if (state.paperKeys[key]) return;
+        state.paperKeys[key] = true;
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: state.symbol, tf: state.tf, pattern: a.top.name,
+            score: a.top.score, bias: t.bias,
+            entry: t.entry, stop: t.stop, target: t.target
+          })
+        }).then(function (r) {
+          // Server menolak karena data basi/entry bergeser: izinkan coba
+          // lagi pada analisa berikutnya dengan harga yang lebih baru.
+          if (r && (r.status === 409 || r.status === 422)) delete state.paperKeys[key];
+        }).catch(function (e) {
+          delete state.paperKeys[key];
+          if (typeof console !== 'undefined' && console.debug) {
+            console.debug('paper record gagal (diabaikan):', e && e.message);
+          }
+        });
+      } catch (e) { /* pencatatan tidak boleh mengganggu analisa */ }
+    }
+    function runAnalysis(animate, explicit) {
+      if (state.busy) {
+        // Analisa baru saat animasi jalan: batalkan yang lama, mulai lagi.
+        if (animate && state.anim) cancelAnimation();
+        else return Promise.resolve();
+      }
+      state.analysis = analyze(state.candles);
+      state.zona = computeZona(state.candles);
+      maybeRecordPaper();
+      var duration = isNum(opts.animationMs) ? clamp(opts.animationMs, 0, 10000) : 3000;
+      // Klik eksplisit user selalu beranimasi (dia yang meminta);
+      // autoplay load awal menghormati prefers-reduced-motion.
+      var doAnim = !!animate && opts.animate !== false && duration > 0 &&
+        (!!explicit || !reducedMotion());
+      if (!doAnim) {
+        markSteps(1);
+        draw(1);
+        renderPanel();
+        return Promise.resolve();
+      }
       state.busy = true;
       analyzeBtn.disabled = true;
-      var items = stepsBox.querySelectorAll('li');
-      items.forEach(function (li) { li.className = ''; });
-      var chain = Promise.resolve();
-      STEPS.forEach(function (_, idx) {
-        chain = chain.then(function () {
-          items[idx].className = 'is-running';
-          return new Promise(function (res) { setTimeout(res, animate ? 340 : 60); });
-        }).then(function () { items[idx].className = 'is-done'; });
-      });
-      return chain.then(function () {
-        state.analysis = analyze(state.candles);
-        state.zona = computeZona(state.candles);
-        draw();
-        renderPanel();
-        state.busy = false;
-        analyzeBtn.disabled = false;
+      renderPanel(); // panel terisi sejak awal (meredup selama drawing)
+      panel.classList.add('is-drawing');
+      markSteps(0);
+      draw(0);
+      return new Promise(function (resolve) {
+        var anim = { start: null, duration: duration, progress: 0, rafId: null, resolve: resolve };
+        state.anim = anim;
+        var raf = typeof global.requestAnimationFrame === 'function'
+          ? global.requestAnimationFrame.bind(global)
+          : function (cb) { return setTimeout(function () { cb(Date.now()); }, 16); };
+        var finish = function () {
+          if (state.anim !== anim) return;
+          state.anim = null;
+          if (anim.safety) clearTimeout(anim.safety);
+          panel.classList.remove('is-drawing');
+          markSteps(1);
+          draw(1);
+          renderPanel();
+          state.busy = false;
+          analyzeBtn.disabled = false;
+          resolve();
+        };
+        var frame = function (ts) {
+          if (state.anim !== anim) return; // sudah dibatalkan
+          if (anim.start == null) anim.start = ts;
+          anim.progress = clamp((ts - anim.start) / anim.duration, 0, 1);
+          markSteps(anim.progress);
+          draw(anim.progress);
+          if (anim.progress < 1) { anim.rafId = raf(frame); return; }
+          finish();
+        };
+        // Pengaman: rAF bisa tidak pernah jalan (tab/iframe tersembunyi) —
+        // jangan sampai tombol terkunci dan chart kosong selamanya.
+        anim.safety = setTimeout(finish, duration + 600);
+        anim.rafId = raf(frame);
       });
     }
 
@@ -638,7 +1058,38 @@
     }
 
     /* ---------- gambar chart ---------- */
-    function draw() {
+    // Sub-progress satu fase animasi, dengan easing easeInOut.
+    function phase(p, from, to) {
+      var t = clamp((p - from) / (to - from), 0, 1);
+      return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    }
+    // Garis parsial: ujung akhir di-lerp sesuai prog; kembalikan titik pena.
+    function partialSeg(ctx, x1, y1, x2, y2, prog) {
+      if (prog <= 0) return null;
+      var ex = x1 + (x2 - x1) * prog, ey = y1 + (y2 - y1) * prog;
+      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(ex, ey); ctx.stroke();
+      return prog < 1 ? { x: ex, y: ey } : null;
+    }
+    function penTip(ctx, tip, color) {
+      if (!tip) return;
+      ctx.save();
+      ctx.shadowColor = color; ctx.shadowBlur = 12;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(tip.x, tip.y, 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(tip.x, tip.y, 1.8, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    // progress 0..1 animasi drawing; tanpa argumen = keadaan akhir (1),
+    // jadi semua pemanggil lama (hover/resize/toggle) tidak berubah.
+    function draw(progress) {
+      var prog = progress == null ? 1 : clamp(progress, 0, 1);
+      var p1 = phase(prog, 0, 0.25);    // baca candle: scan + EMA/RSI
+      var p2 = phase(prog, 0.25, 0.5);  // swing & zigzag
+      var p3 = phase(prog, 0.5, 0.75);  // pola + zona + S/R
+      var p4 = phase(prog, 0.75, 1);    // trade idea
+      state._penTips = [];
       var candles = state.candles, a = state.analysis;
       var wrapW = chartWrap.clientWidth || 360;
       var cssH = wrapW < 520 ? 430 : 520;
@@ -661,8 +1112,12 @@
       var start = candles.length - visible;
       var axisW = 62, timeH = 20, padL = 6, padT = 10;
       var plotW = wrapW - axisW - padL;
-      var rsiH = state.layers.rsi ? Math.round(cssH * 0.17) : 0;
-      var plotH = cssH - timeH - rsiH - padT - (rsiH ? 14 : 0);
+      var paneCount = (state.layers.rsi ? 1 : 0) + (state.layers.macd ? 1 : 0);
+      var paneH = paneCount === 2 ? Math.round(cssH * 0.13)
+        : paneCount === 1 ? Math.round(cssH * 0.17) : 0;
+      var rsiH = state.layers.rsi ? paneH : 0;
+      var macdH = state.layers.macd ? paneH : 0;
+      var plotH = cssH - timeH - padT - paneCount * (paneH + 14);
       var stepX = plotW / (visible + future);
       var x = function (i) { return padL + (i - start + 0.5) * stepX; };
 
@@ -697,20 +1152,27 @@
       }
 
       var lastI = candles.length - 1;
-      if (state.layers.zona && state.zona) drawZona(ctx, state.zona, x, y, start, lastI, padL, plotW, padT, plotH, minP, maxP);
+      if (state.layers.zona && state.zona) drawZona(ctx, state.zona, x, y, start, lastI, padL, plotW, padT, plotH, minP, maxP, phase(p3, 0, 0.7));
       var zones = global.MATARY_AI_ZONES;
       if (Array.isArray(zones)) {
         zones.forEach(function (z) {
           if (!isNum(z.top) || !isNum(z.bottom)) return;
+          var zw = plotW * phase(p3, 0, 0.7);
+          if (zw <= 0) return;
           ctx.fillStyle = /BR1/i.test(z.label || '') ? 'rgba(241,197,107,.13)' : 'rgba(66,217,237,.12)';
-          ctx.fillRect(padL, y(z.top), plotW, Math.max(2, y(z.bottom) - y(z.top)));
+          ctx.fillRect(padL, y(z.top), zw, Math.max(2, y(z.bottom) - y(z.top)));
+          ctx.globalAlpha = phase(p3, 0.4, 1);
           ctx.fillStyle = '#d6e5ee';
           ctx.fillText((z.label || 'ZONA') + ' ' + fmt(z.bottom) + '–' + fmt(z.top), padL + 6, y(z.top) - 4);
+          ctx.globalAlpha = 1;
         });
       }
 
+      // SMC: FVG + Order Block (kotak di bawah candle, fase 3 wipe)
+      if (a && state.layers.smc && a.smc) drawSmc(ctx, a, x, y, start, padL, plotW, p3);
+
       // zona risiko/reward + garis pola (di bawah candle agar candle tetap terbaca)
-      if (a && a.top && state.layers.pola) drawPattern(ctx, a, x, y, start, lastI, future, padL, plotW);
+      if (a && a.top && state.layers.pola) drawPattern(ctx, a, x, y, start, lastI, future, padL, plotW, p3, phase(prog, 0.92, 1));
 
       // candle
       var bw = Math.max(1, Math.min(9, stepX * 0.68));
@@ -724,31 +1186,86 @@
         ctx.fillRect(x(i) - bw / 2, top, bw, Math.max(1, bot - top));
       }
 
+      // Fase 1: pita scan menyapu kiri->kanan di atas candle.
+      if (prog < 1 && p1 > 0 && p1 < 1) {
+        var scanX = padL + plotW * p1;
+        ctx.fillStyle = 'rgba(57,232,255,.07)';
+        ctx.fillRect(Math.max(padL, scanX - 46), padT, Math.min(46, scanX - padL), plotH);
+        ctx.strokeStyle = 'rgba(57,232,255,.55)'; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(scanX, padT); ctx.lineTo(scanX, padT + plotH); ctx.stroke();
+        ctx.lineWidth = 1;
+      }
+
       if (a && state.layers.ema) {
-        drawLine(ctx, a.ema20, start, x, y, '#f5c451', 1.2);
-        drawLine(ctx, a.ema50, start, x, y, '#39e8ff', 1.2);
+        drawLine(ctx, a.ema20, start, x, y, '#f5c451', 1.2, p1);
+        drawLine(ctx, a.ema50, start, x, y, '#39e8ff', 1.2, p1);
+        ctx.globalAlpha = p1;
         ctx.fillStyle = '#f5c451'; ctx.fillText('EMA20', padL + 6, padT + 12);
         ctx.fillStyle = '#39e8ff'; ctx.fillText('EMA50', padL + 52, padT + 12);
+        ctx.globalAlpha = 1;
+      }
+
+      if (a && state.layers.bb && a.bollinger) {
+        var bbProg = phase(p3, 0, 0.8);
+        drawLine(ctx, a.bollinger.upper, start, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
+        drawLine(ctx, a.bollinger.mid, start, x, y, 'rgba(241,197,107,.4)', 1, bbProg);
+        drawLine(ctx, a.bollinger.lower, start, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
+        ctx.globalAlpha = bbProg;
+        ctx.fillStyle = '#f1c56b'; ctx.fillText('BB20', padL + 104, padT + 12);
+        ctx.globalAlpha = 1;
       }
 
       if (a && state.layers.sr) {
-        drawLevel(ctx, a.sr.support, '#2ebd85', 'S', x, y, start, lastI + future, padL, plotW);
-        drawLevel(ctx, a.sr.resistance, '#e5484d', 'R', x, y, start, lastI + future, padL, plotW);
+        drawLevel(ctx, a.sr.support, '#2ebd85', 'S', x, y, start, lastI + future, padL, plotW, phase(p3, 0.45, 1));
+        drawLevel(ctx, a.sr.resistance, '#e5484d', 'R', x, y, start, lastI + future, padL, plotW, phase(p3, 0.6, 1));
       }
 
-      if (a && state.layers.swing) {
-        ctx.font = '9px ui-monospace, monospace';
-        a.swings.forEach(function (s) {
-          if (s.i < start) return;
-          ctx.fillStyle = s.type === 'H' ? '#ff9aa5' : '#8ff0c6';
+      if (a && state.layers.swing && p2 > 0) {
+        var visSwings = a.swings.filter(function (sw) { return sw.i >= start; });
+        // Garis zigzag penghubung digambar progresif mengikuti marker.
+        if (visSwings.length > 1) {
+          var segTotal = visSwings.length - 1;
+          var segFloat = p2 * segTotal;
+          ctx.strokeStyle = 'rgba(214,229,238,.35)'; ctx.lineWidth = 1.1;
           ctx.beginPath();
-          ctx.arc(x(s.i), y(s.price), 2.6, 0, Math.PI * 2);
+          ctx.moveTo(x(visSwings[0].i), y(visSwings[0].price));
+          for (var si = 1; si < visSwings.length; si++) {
+            var segProg = clamp(segFloat - (si - 1), 0, 1);
+            if (segProg <= 0) break;
+            var sx1 = x(visSwings[si - 1].i), sy1 = y(visSwings[si - 1].price);
+            var sx2 = x(visSwings[si].i), sy2 = y(visSwings[si].price);
+            ctx.lineTo(sx1 + (sx2 - sx1) * segProg, sy1 + (sy2 - sy1) * segProg);
+            if (segProg < 1) {
+              state._penTips.push({ x: sx1 + (sx2 - sx1) * segProg, y: sy1 + (sy2 - sy1) * segProg, color: '#d6e5ee' });
+            }
+          }
+          ctx.stroke(); ctx.lineWidth = 1;
+        }
+        ctx.font = '9px ui-monospace, monospace';
+        visSwings.forEach(function (sw, idx) {
+          var local = phase(p2, idx / Math.max(1, visSwings.length), (idx + 1) / Math.max(1, visSwings.length));
+          if (local <= 0) return;
+          ctx.globalAlpha = local;
+          ctx.fillStyle = sw.type === 'H' ? '#ff9aa5' : '#8ff0c6';
+          ctx.beginPath();
+          ctx.arc(x(sw.i), y(sw.price), 2.6 * (0.4 + 0.6 * local), 0, Math.PI * 2);
           ctx.fill();
-          ctx.fillText(s.type, x(s.i) - 3, y(s.price) + (s.type === 'H' ? -7 : 14));
+          ctx.fillText(sw.type, x(sw.i) - 3, y(sw.price) + (sw.type === 'H' ? -7 : 14));
+          ctx.globalAlpha = 1;
         });
       }
 
-      if (a && a.trade && state.layers.pola) drawTrade(ctx, a, x, y, lastI, future, padL, plotW);
+      if (a && state.layers.fibo && a.fibo) {
+        drawFibo(ctx, a, x, y, start, padL, plotW, minP, maxP, phase(p3, 0.15, 1));
+      }
+      if (a && state.layers.pola && a.candlePatterns) {
+        drawCandlePatterns(ctx, a, candles, x, y, start, phase(prog, 0.4, 0.75));
+      }
+      if (a && state.layers.smc && a.smc && a.smc.sweep) {
+        drawSweep(ctx, a.smc.sweep, x, y, start, phase(p3, 0.5, 1));
+      }
+
+      if (a && a.trade && state.layers.pola) drawTrade(ctx, a, x, y, lastI, future, padL, plotW, p4);
 
       // harga terakhir
       var lp = candles[lastI].c;
@@ -761,7 +1278,14 @@
       ctx.fillStyle = '#e9faff';
       ctx.fillText(fmt(lp), padL + plotW + 6, y(lp) + 3);
 
-      if (rsiH && a) drawRsi(ctx, a, start, x, padL, plotW, padT + plotH + 14, rsiH);
+      if (rsiH && a) drawRsi(ctx, a, start, x, padL, plotW, padT + plotH + 14, rsiH, p1);
+      if (macdH && a && a.macd) {
+        drawMacd(ctx, a, start, x, padL, plotW,
+          padT + plotH + 14 + (rsiH ? rsiH + 14 : 0), macdH, p1);
+      }
+
+      // Ujung pena bercahaya di kepala garis yang sedang digambar.
+      (state._penTips || []).forEach(function (tip) { penTip(ctx, tip, tip.color); });
 
       if (state.hoverI != null && state.hoverI >= start && state.hoverI <= lastI) {
         ctx.strokeStyle = 'rgba(214,229,238,.35)';
@@ -770,29 +1294,50 @@
       state._geom = { start: start, stepX: stepX, padL: padL, plotW: plotW };
     }
 
-    function drawLine(ctx, arr, start, x, y, color, width) {
+    function drawLine(ctx, arr, start, x, y, color, width, prog) {
       if (!arr) return;
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
       ctx.strokeStyle = color; ctx.lineWidth = width;
       ctx.beginPath();
       var started = false;
+      var maxI = start + pr * (arr.length - 1 - start);
       for (var i = start; i < arr.length; i++) {
         if (arr[i] == null) continue;
+        if (i > maxI) {
+          // interpolasi segmen terakhir agar ujung garis mulus
+          var prev = i - 1;
+          while (prev >= start && arr[prev] == null) prev--;
+          if (started && prev >= start && i > prev) {
+            var f = (maxI - prev) / (i - prev);
+            if (f > 0) ctx.lineTo(x(prev) + (x(i) - x(prev)) * f,
+              y(arr[prev]) + (y(arr[i]) - y(arr[prev])) * f);
+          }
+          break;
+        }
         if (!started) { ctx.moveTo(x(i), y(arr[i])); started = true; }
         else ctx.lineTo(x(i), y(arr[i]));
       }
       ctx.stroke(); ctx.lineWidth = 1;
     }
 
-    function drawLevel(ctx, lvl, color, tag, x, y, fromI, toI, padL, plotW) {
+    function drawLevel(ctx, lvl, color, tag, x, y, fromI, toI, padL, plotW, prog) {
       if (!lvl) return;
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
+      var x1 = x(Math.max(fromI, 0)), x2 = padL + plotW;
       ctx.strokeStyle = color; ctx.globalAlpha = 0.55; ctx.setLineDash([6, 5]);
-      ctx.beginPath(); ctx.moveTo(x(Math.max(fromI, 0)), y(lvl.price)); ctx.lineTo(padL + plotW, y(lvl.price)); ctx.stroke();
-      ctx.setLineDash([]); ctx.globalAlpha = 1;
+      partialSeg(ctx, x1, y(lvl.price), x2, y(lvl.price), pr);
+      ctx.setLineDash([]); ctx.globalAlpha = phase(pr, 0.5, 1);
       ctx.fillStyle = color;
       ctx.fillText(tag + ' ' + fmt(lvl.price) + ' (' + lvl.touches + 'x)', padL + 6, y(lvl.price) - 4);
+      ctx.globalAlpha = 1;
     }
 
-    function drawZona(ctx, z, x, y, start, lastI, padL, plotW, padT, plotH, minP, maxP) {
+    function drawZona(ctx, z, x, y, start, lastI, padL, plotW, padT, plotH, minP, maxP, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
+      var wipeW = plotW * pr;
       ctx.save();
       ctx.beginPath();
       ctx.rect(padL, padT, plotW, plotH);
@@ -802,14 +1347,15 @@
         var zone = row[1];
         if (!zone || zone.top < minP || zone.bottom > maxP) return;
         ctx.fillStyle = row[2];
-        ctx.fillRect(padL, y(zone.top), plotW, Math.max(2, y(zone.bottom) - y(zone.top)));
+        ctx.fillRect(padL, y(zone.top), wipeW, Math.max(2, y(zone.bottom) - y(zone.top)));
         ctx.strokeStyle = row[3]; ctx.globalAlpha = 0.6;
-        ctx.beginPath(); ctx.moveTo(padL, y(zone.top)); ctx.lineTo(padL + plotW, y(zone.top)); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(padL, y(zone.bottom)); ctx.lineTo(padL + plotW, y(zone.bottom)); ctx.stroke();
-        ctx.globalAlpha = 1;
+        ctx.beginPath(); ctx.moveTo(padL, y(zone.top)); ctx.lineTo(padL + wipeW, y(zone.top)); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(padL, y(zone.bottom)); ctx.lineTo(padL + wipeW, y(zone.bottom)); ctx.stroke();
+        ctx.globalAlpha = phase(pr, 0.4, 1);
         ctx.fillStyle = row[3];
         ctx.font = 'bold 10px ui-monospace, monospace';
         ctx.fillText(row[0] + ' ' + fmt(zone.bottom) + '–' + fmt(zone.top), padL + 6, y(zone.top) - 4);
+        ctx.globalAlpha = 1;
       });
       // marker break struktur (BOS/CHoCH) terakhir yang terlihat
       ctx.font = '9px ui-monospace, monospace';
@@ -818,7 +1364,7 @@
         var bull = b.type === 'bull';
         ctx.strokeStyle = bull ? 'rgba(46,189,133,.65)' : 'rgba(229,72,77,.65)';
         ctx.setLineDash([3, 4]);
-        ctx.beginPath(); ctx.moveTo(x(b.index), y(b.level)); ctx.lineTo(padL + plotW, y(b.level)); ctx.stroke();
+        partialSeg(ctx, x(b.index), y(b.level), padL + plotW, y(b.level), pr);
         ctx.setLineDash([]);
         ctx.fillStyle = bull ? '#8ff0c6' : '#ff9aa5';
         ctx.fillText(bull ? 'Break ↑' : 'Break ↓', x(b.index) + 3, y(b.level) - 4);
@@ -827,61 +1373,230 @@
       ctx.font = '10px ui-monospace, monospace';
     }
 
-    function drawPattern(ctx, a, x, y, start, lastI, future, padL, plotW) {
+    function drawPattern(ctx, a, x, y, start, lastI, future, padL, plotW, prog, labelProg) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
       var p = a.top, endX = padL + plotW;
       var fromI = Math.max(p.startI, start);
       ctx.lineWidth = 1.8;
-      [['upper', '#b18cff'], ['lower', '#b18cff']].forEach(function (pair) {
+      // Batas atas digambar dulu, lalu batas bawah — seperti tangan analis.
+      [['upper', phase(pr, 0, 0.45)], ['lower', phase(pr, 0.35, 0.8)]].forEach(function (pair) {
         var line = p[pair[0]];
-        ctx.strokeStyle = pair[1];
-        ctx.beginPath();
-        ctx.moveTo(x(fromI), y(lineAt(line, fromI)));
-        ctx.lineTo(endX, y(lineAt(line, lastI + future)));
-        ctx.stroke();
+        ctx.strokeStyle = '#b18cff';
+        var tip = partialSeg(ctx, x(fromI), y(lineAt(line, fromI)),
+          endX, y(lineAt(line, lastI + future)), pair[1]);
+        if (tip) state._penTips.push({ x: tip.x, y: tip.y, color: '#b18cff' });
       });
       if (p.wolfeLines) {
         ctx.strokeStyle = 'rgba(57,232,255,.8)'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.3;
-        ctx.beginPath();
-        ctx.moveTo(x(Math.max(p.startI, start)), y(lineAt(p.wolfeLines.l14, Math.max(p.startI, start))));
-        ctx.lineTo(endX, y(lineAt(p.wolfeLines.l14, lastI + future)));
-        ctx.stroke(); ctx.setLineDash([]);
+        var wtip = partialSeg(ctx, x(fromI), y(lineAt(p.wolfeLines.l14, fromI)),
+          endX, y(lineAt(p.wolfeLines.l14, lastI + future)), phase(pr, 0.7, 1));
+        if (wtip) state._penTips.push({ x: wtip.x, y: wtip.y, color: '#39e8ff' });
+        ctx.setLineDash([]);
       }
       ctx.lineWidth = 1;
-      // label pola di titik awal pola
-      ctx.fillStyle = '#d9c8ff';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.fillText(p.name + ' • skor ' + p.score, x(fromI) + 4, Math.max(16, y(lineAt(p.upper, fromI)) - 8));
-      ctx.font = '10px ui-monospace, monospace';
+      // Label pola muncul paling akhir (fase trade idea).
+      var lp = labelProg == null ? 1 : labelProg;
+      if (lp > 0) {
+        ctx.globalAlpha = lp;
+        ctx.fillStyle = '#d9c8ff';
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.fillText(p.name + ' • skor ' + p.score, x(fromI) + 4,
+          Math.max(16, y(lineAt(p.upper, fromI)) - 8) + (1 - lp) * 6);
+        ctx.globalAlpha = 1;
+        ctx.font = '10px ui-monospace, monospace';
+      }
     }
 
-    function drawTrade(ctx, a, x, y, lastI, future, padL, plotW) {
+    function drawTrade(ctx, a, x, y, lastI, future, padL, plotW, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
       var t = a.trade, x0 = x(lastI), x1 = padL + plotW;
       var buy = t.bias === 'BUY';
-      // zona reward (hijau) & risiko (merah)
+      // Zona reward/risiko tumbuh ke kanan.
+      var zoneW = (x1 - x0) * phase(pr, 0, 0.55);
       ctx.fillStyle = 'rgba(46,189,133,.16)';
-      ctx.fillRect(x0, Math.min(y(t.entry), y(t.target)), x1 - x0, Math.abs(y(t.target) - y(t.entry)));
+      ctx.fillRect(x0, Math.min(y(t.entry), y(t.target)), zoneW, Math.abs(y(t.target) - y(t.entry)));
       ctx.fillStyle = 'rgba(229,72,77,.16)';
-      ctx.fillRect(x0, Math.min(y(t.entry), y(t.stop)), x1 - x0, Math.abs(y(t.stop) - y(t.entry)));
-      // proyeksi putus-putus entry -> target
+      ctx.fillRect(x0, Math.min(y(t.entry), y(t.stop)), zoneW, Math.abs(y(t.stop) - y(t.entry)));
+      // Proyeksi putus-putus entry -> target dengan ujung pena.
       ctx.strokeStyle = buy ? '#2ebd85' : '#e5484d';
       ctx.setLineDash([6, 5]); ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(x0, y(t.entry));
-      ctx.lineTo(x(lastI + Math.round(future * 0.7)), y(t.target));
-      ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
-      [['TARGET ' + fmt(t.target), t.target, '#2ebd85'],
-       [(buy ? 'BUY ' : 'SELL ') + fmt(t.entry), t.entry, '#e9faff'],
-       ['STOP ' + fmt(t.stop), t.stop, '#e5484d']].forEach(function (row) {
+      var ptip = partialSeg(ctx, x0, y(t.entry),
+        x(lastI + Math.round(future * 0.7)), y(t.target), phase(pr, 0.4, 1));
+      if (ptip) state._penTips.push({ x: ptip.x, y: ptip.y, color: buy ? '#2ebd85' : '#e5484d' });
+      ctx.setLineDash([]); ctx.lineWidth = 1;
+      // Garis entry/stop/target memanjang bergantian, label pop di akhir.
+      [[(buy ? 'BUY ' : 'SELL ') + fmt(t.entry), t.entry, '#e9faff', phase(pr, 0.1, 0.6)],
+       ['STOP ' + fmt(t.stop), t.stop, '#e5484d', phase(pr, 0.3, 0.8)],
+       ['TARGET ' + fmt(t.target), t.target, '#2ebd85', phase(pr, 0.5, 1)]].forEach(function (row) {
+        if (row[3] <= 0) return;
         ctx.strokeStyle = row[2];
-        ctx.beginPath(); ctx.moveTo(x0, y(row[1])); ctx.lineTo(x1, y(row[1])); ctx.stroke();
-        ctx.fillStyle = row[2];
-        ctx.font = 'bold 10px ui-monospace, monospace';
-        ctx.fillText(row[0], Math.max(padL + 4, x1 - 118), y(row[1]) - 4);
+        partialSeg(ctx, x0, y(row[1]), x1, y(row[1]), row[3]);
+        var la = phase(row[3], 0.75, 1);
+        if (la > 0) {
+          ctx.globalAlpha = la;
+          ctx.fillStyle = row[2];
+          ctx.font = 'bold 10px ui-monospace, monospace';
+          ctx.fillText(row[0], Math.max(padL + 4, x1 - 118), y(row[1]) - 4 + (1 - la) * 5);
+          ctx.globalAlpha = 1;
+        }
       });
       ctx.font = '10px ui-monospace, monospace';
     }
 
-    function drawRsi(ctx, a, start, x, padL, plotW, top, height) {
+
+    function drawFibo(ctx, a, x, y, start, padL, plotW, minP, maxP, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0 || !a.fibo) return;
+      var x1 = Math.max(padL, x(Math.max(a.fibo.from.i, start)));
+      var x2 = padL + plotW;
+      ctx.font = '9px ui-monospace, monospace';
+      a.fibo.levels.forEach(function (lv, idx) {
+        if (lv.price < minP || lv.price > maxP) return;
+        var near = a.fibo.nearest && lv.ratio === a.fibo.nearest.ratio;
+        var lp = phase(pr, idx * 0.1, 0.55 + idx * 0.1);
+        if (lp <= 0) return;
+        ctx.strokeStyle = near ? 'rgba(245,196,81,.95)' : 'rgba(245,196,81,.42)';
+        ctx.lineWidth = near ? 1.5 : 1;
+        ctx.setLineDash([2, 4]);
+        var tip = partialSeg(ctx, x1, y(lv.price), x2, y(lv.price), lp);
+        ctx.setLineDash([]);
+        if (tip && near) state._penTips.push({ x: tip.x, y: tip.y, color: '#f5c451' });
+        ctx.globalAlpha = phase(lp, 0.6, 1);
+        ctx.fillStyle = near ? '#ffd98a' : 'rgba(245,196,81,.75)';
+        ctx.textAlign = 'right';
+        ctx.fillText('Fibo ' + lv.ratio.toFixed(3) + ' ' + fmt(lv.price), x2 - 4, y(lv.price) - 3);
+        ctx.textAlign = 'left';
+        ctx.globalAlpha = 1;
+      });
+      ctx.lineWidth = 1;
+      ctx.font = '10px ui-monospace, monospace';
+    }
+
+    function smcBox(ctx, box, label, fill, stroke, x, y, start, padL, plotW, prog) {
+      if (!box) return;
+      var x1 = Math.max(padL, x(Math.max(box.startI != null ? box.startI : box.i, start)));
+      var x2 = padL + plotW;
+      var w = (x2 - x1) * prog;
+      if (w <= 0) return;
+      ctx.fillStyle = fill;
+      ctx.fillRect(x1, y(box.top), w, Math.max(2, y(box.bottom) - y(box.top)));
+      ctx.strokeStyle = stroke; ctx.globalAlpha = 0.65;
+      ctx.beginPath(); ctx.moveTo(x1, y(box.top)); ctx.lineTo(x1 + w, y(box.top)); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x1, y(box.bottom)); ctx.lineTo(x1 + w, y(box.bottom)); ctx.stroke();
+      ctx.globalAlpha = phase(prog, 0.45, 1);
+      ctx.fillStyle = stroke;
+      ctx.font = 'bold 9px ui-monospace, monospace';
+      ctx.fillText(label, x1 + 4, y(box.top) - 3);
+      ctx.globalAlpha = 1;
+      ctx.font = '10px ui-monospace, monospace';
+    }
+
+    function drawSmc(ctx, a, x, y, start, padL, plotW, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
+      var fvg = a.smc.fvg || {};
+      smcBox(ctx, fvg.bullish, 'FVG Bull', 'rgba(46,189,133,.14)', '#2ebd85',
+        x, y, start, padL, plotW, phase(pr, 0, 0.75));
+      smcBox(ctx, fvg.bearish, 'FVG Bear', 'rgba(229,72,77,.14)', '#e5484d',
+        x, y, start, padL, plotW, phase(pr, 0.15, 0.9));
+      var ob = a.smc.orderBlock;
+      if (ob) {
+        smcBox(ctx, ob, ob.type === 'bullish' ? 'OB Bull' : 'OB Bear',
+          ob.type === 'bullish' ? 'rgba(57,232,255,.13)' : 'rgba(255,154,165,.13)',
+          ob.type === 'bullish' ? '#39e8ff' : '#ff9aa5',
+          x, y, start, padL, plotW, phase(pr, 0.3, 1));
+      }
+    }
+
+    function drawSweep(ctx, sweep, x, y, start, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0 || sweep.i < start) return;
+      var cx = x(sweep.i), cy = y(sweep.level);
+      var r = 5 * (0.4 + 0.6 * pr);
+      ctx.save();
+      ctx.globalAlpha = pr;
+      ctx.strokeStyle = sweep.bias === 'Bullish' ? '#8ff0c6' : '#ff9aa5';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r, cy); ctx.lineTo(cx, cy + r); ctx.lineTo(cx - r, cy);
+      ctx.closePath(); ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.font = 'bold 9px ui-monospace, monospace';
+      ctx.fillText('Sweep ' + sweep.type, cx + 8, cy + 3);
+      ctx.restore();
+      ctx.font = '10px ui-monospace, monospace';
+    }
+
+    function drawCandlePatterns(ctx, a, candles, x, y, start, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0) return;
+      var list = (a.candlePatterns || []).filter(function (cp) { return cp.i >= start; });
+      ctx.font = 'bold 10px system-ui, sans-serif';
+      list.forEach(function (cp, idx) {
+        var local = phase(pr, idx / Math.max(1, list.length), (idx + 1) / Math.max(1, list.length));
+        if (local <= 0) return;
+        var c = candles[cp.i];
+        var bull = cp.bias === 'Bullish', bear = cp.bias === 'Bearish';
+        var cy = bull ? y(c.l) + 14 : y(c.h) - 10;
+        ctx.save();
+        ctx.globalAlpha = local;
+        ctx.fillStyle = bull ? '#8ff0c6' : bear ? '#ff9aa5' : '#ffd98a';
+        ctx.textAlign = 'center';
+        ctx.fillText(bull ? '▲' : bear ? '▼' : '◆', x(cp.i), cy + (1 - local) * (bull ? 6 : -6));
+        ctx.restore();
+      });
+      ctx.textAlign = 'left';
+      ctx.font = '10px ui-monospace, monospace';
+    }
+
+    function drawMacd(ctx, a, start, x, yUnused, padL, plotW, top, height, prog) {
+      var pr = prog == null ? 1 : prog;
+      var m = a.macd;
+      ctx.fillStyle = 'rgba(15,32,56,.55)';
+      ctx.fillRect(padL, top, plotW, height);
+      var maxAbs = 0, i;
+      for (i = start; i < m.hist.length; i++) {
+        [m.line[i], m.signal[i], m.hist[i]].forEach(function (v) {
+          if (v != null) maxAbs = Math.max(maxAbs, Math.abs(v));
+        });
+      }
+      if (!(maxAbs > 0)) maxAbs = 1;
+      var zeroY = top + height / 2;
+      var my = function (v) { return zeroY - (v / maxAbs) * (height / 2 - 4); };
+      ctx.strokeStyle = 'rgba(127,152,169,.35)'; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(padL, zeroY); ctx.lineTo(padL + plotW, zeroY); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#39e8ff';
+      ctx.fillText('MACD ' + fmt(m.macdVal) + ' / Signal ' + fmt(m.signalVal) +
+        ' / Hist ' + fmt(m.histVal), padL + 6, top + 12);
+      if (pr <= 0) return;
+      var maxI = start + pr * (m.hist.length - 1 - start);
+      var bw = Math.max(1, Math.min(6, (plotW / Math.max(1, m.hist.length - start)) * 0.6));
+      for (i = start; i < m.hist.length && i <= maxI; i++) {
+        if (m.hist[i] == null) continue;
+        ctx.fillStyle = m.hist[i] >= 0 ? 'rgba(46,189,133,.55)' : 'rgba(229,72,77,.55)';
+        ctx.fillRect(x(i) - bw / 2, Math.min(zeroY, my(m.hist[i])), bw,
+          Math.max(1, Math.abs(my(m.hist[i]) - zeroY)));
+      }
+      // garis MACD + signal progresif (fase 1, seperti RSI)
+      [['line', '#39e8ff'], ['signal', '#f5c451']].forEach(function (pair) {
+        var arr = m[pair[0]];
+        ctx.strokeStyle = pair[1]; ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        var started = false;
+        for (var j = start; j < arr.length && j <= maxI; j++) {
+          if (arr[j] == null) continue;
+          if (!started) { ctx.moveTo(x(j), my(arr[j])); started = true; }
+          else ctx.lineTo(x(j), my(arr[j]));
+        }
+        ctx.stroke(); ctx.lineWidth = 1;
+      });
+    }
+
+    function drawRsi(ctx, a, start, x, padL, plotW, top, height, prog) {
+      var pr = prog == null ? 1 : prog;
       ctx.fillStyle = 'rgba(15,32,56,.55)';
       ctx.fillRect(padL, top, plotW, height);
       var ry = function (v) { return top + (1 - v / 100) * height; };
@@ -893,15 +1608,18 @@
       });
       ctx.fillStyle = '#b18cff';
       ctx.fillText('RSI14' + (a.rsi != null ? ' ' + fmt(a.rsi, 1) : ''), padL + 6, top + 12);
-      ctx.strokeStyle = '#b18cff'; ctx.lineWidth = 1.3;
-      ctx.beginPath();
-      var started = false;
-      for (var i = start; i < a.rsiArr.length; i++) {
-        if (a.rsiArr[i] == null) continue;
-        if (!started) { ctx.moveTo(x(i), ry(a.rsiArr[i])); started = true; }
-        else ctx.lineTo(x(i), ry(a.rsiArr[i]));
+      if (pr > 0) {
+        ctx.strokeStyle = '#b18cff'; ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        var started = false;
+        var maxI = start + pr * (a.rsiArr.length - 1 - start);
+        for (var i = start; i < a.rsiArr.length && i <= maxI; i++) {
+          if (a.rsiArr[i] == null) continue;
+          if (!started) { ctx.moveTo(x(i), ry(a.rsiArr[i])); started = true; }
+          else ctx.lineTo(x(i), ry(a.rsiArr[i]));
+        }
+        ctx.stroke(); ctx.lineWidth = 1;
       }
-      ctx.stroke(); ctx.lineWidth = 1;
     }
 
     function renderPanel() {
@@ -945,6 +1663,96 @@
           '</ul><p>Zona dihitung dari candle yang sama oleh zona-chart-engine.js. ' +
           'Kalau arah pola dan arah zona berbeda, itu konflik — tunggu konfirmasi, jangan dipaksakan.</p></div>';
       }
+
+      // Ringkasan konfluensi deskriptif + analisa teknikal lainnya.
+      var conf = buildConfluence(a, state.zona);
+      var biasCls = function (b) {
+        return b === 'Bullish' ? 'maa-bull' : b === 'Bearish' ? 'maa-bear' : 'maa-netral';
+      };
+      html += '<div class="maa-card"><strong>Ringkasan Konfluensi</strong>' +
+        '<ul class="maa-candidates maa-conf">' +
+        conf.rows.map(function (r) {
+          return '<li><span>' + esc(r.label) + '</span>' +
+            '<span class="' + biasCls(r.bias) + '">' + r.bias + '</span>' +
+            '<span>' + esc(r.value) + '</span></li>';
+        }).join('') + '</ul>' +
+        '<p><b>' + conf.bullish + ' bullish • ' + conf.bearish + ' bearish • ' +
+        conf.netral + ' netral.</b> Hitungan konfluensi deskriptif, bukan ' +
+        'probabilitas menang / bukan sinyal.</p></div>';
+
+      var techRows = [];
+      if (a.fibo && a.fibo.nearest) {
+        techRows.push(['Fibonacci terdekat',
+          'level ' + a.fibo.nearest.ratio.toFixed(3) + ' di ' + fmt(a.fibo.nearest.price) +
+          ' (leg ' + a.fibo.direction + ' ' + fmt(a.fibo.from.price) + ' → ' + fmt(a.fibo.to.price) + ')',
+          'Harga ' + fmt(a.price) + ', jarak ' + fmt(Math.abs(a.price - a.fibo.nearest.price)) +
+          ' dari level itu. Area pantau reaksi, bukan jaminan pantulan.']);
+      } else {
+        techRows.push(['Fibonacci', 'tidak ada leg swing yang cukup', 'Tunggu swing terbentuk.']);
+      }
+      if (a.bollinger && a.bollinger.percentB != null) {
+        var bb = a.bollinger;
+        techRows.push(['Bollinger Bands (20, 2σ)',
+          '%B ' + fmt(bb.percentB, 2) + ' • band ' + fmt(bb.lowerVal) + ' – ' + fmt(bb.upperVal) +
+          ' • bandwidth ' + fmt(bb.bandwidth * 100, 2) + '% (' + bb.state + ')',
+          bb.state === 'squeeze' ? 'Band menyempit vs median — volatilitas terkompresi, waspada ekspansi arah mana pun.'
+            : bb.state === 'ekspansi' ? 'Band melebar vs median — volatilitas sedang mengembang.'
+            : 'Lebar band normal vs median terakhir.']);
+      }
+      if (a.macd && a.macd.histVal != null) {
+        var md = a.macd;
+        techRows.push(['MACD (12,26,9)',
+          md.bias + ' • MACD ' + fmt(md.macdVal) + ' / Signal ' + fmt(md.signalVal) +
+          ' / Histogram ' + fmt(md.histVal) +
+          (md.histExpanding != null ? ' (' + (md.histExpanding ? 'mengembang' : 'menyusut') + ')' : ''),
+          md.crossBarsAgo != null
+            ? 'Cross ' + md.crossType + ' terakhir ' + md.crossBarsAgo + ' bar lalu.'
+            : 'Belum ada cross pada data ini.']);
+      }
+      var fvg = a.smc && a.smc.fvg ? a.smc.fvg : {};
+      var fvgText = [];
+      if (fvg.bullish) fvgText.push('Bullish ' + fmt(fvg.bullish.bottom) + ' – ' + fmt(fvg.bullish.top) +
+        ' (' + fmtTime(fvg.bullish.t) + ' WIB)');
+      if (fvg.bearish) fvgText.push('Bearish ' + fmt(fvg.bearish.bottom) + ' – ' + fmt(fvg.bearish.top) +
+        ' (' + fmtTime(fvg.bearish.t) + ' WIB)');
+      techRows.push(['Fair Value Gap (belum terisi)',
+        fvgText.length ? fvgText.join(' • ') : 'tidak ada',
+        fvgText.length ? 'Celah harga yang belum ditutup penuh; sering jadi area pantau reaksi.'
+          : 'Tidak ada FVG terbuka pada data ini.']);
+      var ob = a.smc ? a.smc.orderBlock : null;
+      techRows.push(['Order Block',
+        ob ? (ob.type === 'bullish' ? 'Bullish ' : 'Bearish ') + fmt(ob.bottom) + ' – ' + fmt(ob.top) +
+          ' (' + fmtTime(ob.t) + ' WIB)' : 'tidak ada',
+        ob ? 'Candle berlawanan arah terakhir sebelum break struktur; area pantau, bukan jaminan.'
+          : 'Tidak ada break struktur + order block yang jelas.']);
+      var swp = a.smc ? a.smc.sweep : null;
+      techRows.push(['Liquidity Sweep',
+        swp ? 'Sweep ' + swp.type + ' di ' + fmt(swp.level) + ' (' + fmtTime(swp.t) + ' WIB)' : 'tidak ada',
+        swp ? 'Wick menembus swing ' + swp.type + ' lalu close kembali ke dalam — bacaan ' +
+          swp.bias.toLowerCase() + ' deskriptif.'
+          : 'Tidak ada sweep dalam 30 bar terakhir.']);
+      techRows.push(['Pola candle terakhir',
+        a.candlePatterns && a.candlePatterns.length
+          ? a.candlePatterns.map(function (cp) {
+              return cp.name + ' (' + fmtTime(cp.t) + ' WIB)';
+            }).join(' • ')
+          : 'tidak ada pola menonjol',
+        'Dari 12 bar terakhir; penanda ▲/▼/◆ di chart (layer Pola). Konteks lokasi lebih penting dari namanya.']);
+      if (a.volatility) {
+        techRows.push(['Volatilitas (ATR14)',
+          fmt(a.atr) + ' • rezim ' + a.volatility.regime +
+          (a.volatility.ratio != null ? ' (' + fmt(a.volatility.ratio, 2) + '× median 100 bar)' : ''),
+          a.volatility.regime === 'tinggi' ? 'Gerakan lebih liar dari biasanya — stop sempit rawan kena noise.'
+            : a.volatility.regime === 'rendah' ? 'Gerakan lebih tenang dari biasanya.'
+            : 'Volatilitas di kisaran normalnya.']);
+      }
+      html += '<div class="maa-card"><strong>Analisa Teknikal Lainnya</strong>' +
+        '<ul class="maa-tech">' +
+        techRows.map(function (r) {
+          return '<li><span>' + esc(r[0]) + '</span><b>' + esc(r[1]) + '</b>' +
+            '<span>' + esc(r[2]) + '</span></li>';
+        }).join('') + '</ul></div>';
+
       if (a.reasons.length) {
         html += '<div class="maa-card"><strong>Alasan analisa</strong><ul class="maa-reasons">' +
           a.reasons.map(function (r) { return '<li>' + esc(r) + '</li>'; }).join('') + '</ul></div>';
@@ -961,8 +1769,9 @@
 
     canvas.addEventListener('pointermove', onHover);
     canvas.addEventListener('pointerdown', onHover);
-    canvas.addEventListener('pointerleave', function () { state.hoverI = null; draw(); });
+    canvas.addEventListener('pointerleave', function () { state.hoverI = null; if (!state.anim) draw(); });
     function onHover(ev) {
+      if (state.anim) return; // jangan lawan loop rAF animasi drawing
       var g = state._geom;
       if (!g || !state.candles.length) return;
       var rect = canvas.getBoundingClientRect();
@@ -980,13 +1789,15 @@
     var resizeTimer = null;
     global.addEventListener('resize', function () {
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(draw, 120);
+      resizeTimer = setTimeout(function () { draw(state.anim ? state.anim.progress : 1); }, 120);
     });
 
     loadCandles(state.tf).then(function (candles) {
       state.candles = candles;
       draw();
-      runAnalysis(true);
+      // Autoplay animasi drawing sekali saat pertama tampil, supaya gaya
+      // analisanya langsung terlihat tanpa harus klik dulu.
+      runAnalysis(true, false);
     });
 
     // Auto-refresh data live tiap 60 detik: hanya saat tab terlihat dan
@@ -1003,7 +1814,7 @@
     if (opts.apiUrl && !opts.demoOnly && typeof fetch === 'function' &&
         typeof setInterval === 'function') {
       refreshTimer = setInterval(function () {
-        if (refreshing || state.busy) return;
+        if (refreshing) return;
         if (typeof document !== 'undefined') {
           if (document.hidden) return;
           if (document.contains && !document.contains(root)) return;
@@ -1013,6 +1824,7 @@
         loadCandles(state.tf).then(function (candles) {
           refreshing = false;
           if (candleSignature(candles) === before) return;
+          if (state.anim) cancelAnimation(); // data baru: lompat ke final
           state.candles = candles;
           draw();
           runAnalysis(false);
@@ -1022,11 +1834,14 @@
 
     return {
       setTf: setTf,
-      analyze: function () { return runAnalysis(true); },
+      analyze: function () { return runAnalysis(true, true); },
       getState: function () { return state; },
       destroy: function () {
+        cancelAnimation();
         if (refreshTimer) clearInterval(refreshTimer);
         refreshTimer = null;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = null;
       }
     };
   }
@@ -1034,7 +1849,12 @@
   var api = {
     mount: mount, analyze: analyze, ema: ema, atr: atr, rsi: rsi,
     zigzag: zigzag, resample: resample, computeRR: computeRR,
-    linreg: linreg, PATTERN_NAMES: PATTERN_NAMES
+    linreg: linreg, PATTERN_NAMES: PATTERN_NAMES,
+    bollinger: bollinger, macd: macd, fibonacci: fibonacci,
+    detectFVG: detectFVG, detectOrderBlock: detectOrderBlock,
+    liquiditySweep: liquiditySweep, candlePatterns: candlePatterns,
+    swingStructure: swingStructure, volatilityRegime: volatilityRegime,
+    buildConfluence: buildConfluence
   };
   global.MATARY_AI_ANALYST = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

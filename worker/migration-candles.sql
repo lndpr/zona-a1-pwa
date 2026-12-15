@@ -17,3 +17,8 @@ CREATE TABLE IF NOT EXISTS candles (
 
 CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_t
 ON candles (symbol, tf, t DESC);
+
+-- Catatan 15 Des 2026: bila tabel candles LAMA sudah ada tanpa kolom
+-- updated_at, endpoint versi baru menambahkannya otomatis (self-migration).
+-- Manual (sekali saja, error "duplicate column" berarti sudah ada):
+--   ALTER TABLE candles ADD COLUMN updated_at INTEGER DEFAULT 0;

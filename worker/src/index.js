@@ -1,5 +1,6 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handleCandles } from "./candles-endpoint.js";
+import { handleAiPerformance, evaluateAiPaperTrades } from "./ai-performance-endpoint.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
 import { handleSiteAnalytics } from "./site-analytics.js";
 import { handleIndicatorAccess, handleIndicatorEvent, handleIndicatorStats } from "./indicator-access.js";
@@ -431,6 +432,15 @@ if (url.pathname === "/tick-watcher/ensure" && request.method === "POST") {
 if (url.pathname === "/api/candles") {
   try {
     return await handleCandles(request, env);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message || e) }, 500);
+  }
+}
+
+// AI PERFORMANCE API — paper trade Analis AI (terpisah dari P/L EA asli)
+if (url.pathname === "/api/ai-performance" || url.pathname === "/api/ai-performance/record") {
+  try {
+    return await handleAiPerformance(request, env);
   } catch (e) {
     return json({ ok: false, error: String(e && e.message || e) }, 500);
   }
@@ -1363,6 +1373,12 @@ async scheduled(event,env,ctx){
 
 ctx.waitUntil(
 runPushAlerts(env).catch(e=>console.log("PUSH CRON ERROR:",e&&e.message))
+);
+
+// Evaluasi paper trade Analis AI (TP/SL/timeout dari tabel candles).
+// Bounded + tabel sendiri; kegagalan tidak mengganggu push alerts.
+ctx.waitUntil(
+evaluateAiPaperTrades(env).catch(e=>console.log("AI PAPER CRON ERROR:",e&&e.message))
 );
 
 }
