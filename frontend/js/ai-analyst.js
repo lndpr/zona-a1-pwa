@@ -775,7 +775,10 @@
       // aktif). paperLoaded=false sampai fetch pertama berhasil.
       paperTrades: [],
       paperLoaded: false,
-      paperLastFetch: 0
+      paperLastFetch: 0,
+      // Nomor urut muatan candle: klik TF cepat / auto-refresh yang
+      // responsnya datang terlambat tidak boleh menimpa TF terakhir.
+      loadSeq: 0
     };
 
     root.innerHTML = '';
@@ -894,7 +897,8 @@
       return [];
     }
 
-    function loadCandles(tf) {
+    function loadCandles(tf, seq) {
+      var isCurrent = function () { return seq == null || seq === state.loadSeq; };
       if (opts.apiUrl && !opts.demoOnly && typeof fetch === 'function') {
         var url = opts.apiUrl + '?symbol=' + encodeURIComponent(state.symbol) +
           '&tf=' + encodeURIComponent(tf) + '&limit=240';
@@ -912,30 +916,40 @@
           // Jujur soal kebasian: percaya flag stale server, dan cek sendiri
           // umur candle terakhir (> 2x timeframe = basi) sebagai pengaman.
           var isStale = !!(data && data.stale) || (Date.now() - latestT > 2 * tfMs);
-          state.dataLive = !isStale;
-          if (isStale) {
-            setSource('DATA LIVE BASI — candle terakhir ' + fmtTime(latestT) + ' WIB ' +
-              '(umur ~' + fmtAge(Date.now() - latestT) + '). EA/chart mungkin mati atau ' +
-              'market tutup; analisa dari data terakhir yang tersimpan, bukan harga sekarang.', true);
-          } else {
-            var upd = data && data.updated_at ? +data.updated_at : latestT;
-            setSource('Data candle live dari server (' + state.symbol + ' ' + tf +
-              ') • update terakhir ' + fmtTime(upd) + ' WIB.', false);
+          if (isCurrent()) {
+            state.dataLive = !isStale;
+            if (isStale) {
+              setSource('DATA LIVE BASI — candle terakhir ' + fmtTime(latestT) + ' WIB ' +
+                '(umur ~' + fmtAge(Date.now() - latestT) + '). EA/chart mungkin mati atau ' +
+                'market tutup; analisa dari data terakhir yang tersimpan, bukan harga sekarang.', true);
+            } else {
+              var upd = data && data.updated_at ? +data.updated_at : latestT;
+              setSource('Data candle live dari server (' + state.symbol + ' ' + tf +
+                ') • update terakhir ' + fmtTime(upd) + ' WIB.', false);
+            }
           }
           return candles;
         }).catch(function () {
-          state.dataLive = false;
-          setSource('DATA DEMO HISTORIS — endpoint candle belum tersedia / gagal dimuat. Bukan harga live.', true);
+          if (isCurrent()) {
+            state.dataLive = false;
+            setSource('DATA DEMO HISTORIS — endpoint candle belum tersedia / gagal dimuat. Bukan harga live.', true);
+          }
           return demoCandles(tf);
         });
       }
-      state.dataLive = false;
+      if (isCurrent()) state.dataLive = false;
       return Promise.resolve(demoCandles(tf));
     }
 
     function setTf(tf) {
+      // Klik TF adalah aksi eksplisit user — termasuk klik TF yang sama,
+      // yang berperilaku seperti klik Analisa AI (animasi diulang).
+      // Animasi lama dibatalkan bersih; muatan lama yang datang terlambat
+      // diabaikan lewat loadSeq, jadi TF terakhir yang menang.
       if (state.anim) cancelAnimation();
-      else if (state.busy) return;
+      state.busy = false;
+      analyzeBtn.disabled = false;
+      var seq = ++state.loadSeq;
       state.tf = tf;
       fetchPaperStatus(true); // status paper TF baru, lewati throttle
       badge.textContent = state.symbol + ' • ' + tf;
@@ -944,18 +958,27 @@
         b.classList.toggle('is-active', on);
         b.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
-      loadCandles(tf).then(function (candles) {
+      loadCandles(tf, seq).then(function (candles) {
+        if (seq !== state.loadSeq) return; // sudah diganti TF lagi
         state.candles = candles;
         state.view = null; // ganti TF/sumber data: zoom kembali ke bawaan
         state.hoverI = null;
-        runAnalysis(false);
+        // Animasi drawing penuh seperti klik Analisa AI, juga untuk data
+        // demo/basi yang ditampilkan (label jujurnya tidak berubah).
+        // Candle < 60 bar: tidak ada yang bisa digambar, langsung final
+        // dengan pesan data kurang. opts.animate=false tetap dihormati
+        // di runAnalysis.
+        if (candles.length >= 60) runAnalysis(true, true);
+        else runAnalysis(false);
       });
     }
 
     /* ---- animasi "drawing": garis digambar stroke-by-stroke ----
-       Hanya untuk klik Analisa AI / api.analyze(). Ganti TF, auto-refresh,
-       toggle layer, hover, resize = keadaan akhir langsung, tanpa replay.
-       prefers-reduced-motion atau opts.animate=false -> langsung final. */
+       Untuk klik Analisa AI / api.analyze(), klik/ganti TF, dan autoplay
+       sekali saat mount. Auto-refresh, toggle layer, zoom/pan, hover,
+       resize = keadaan akhir langsung, tanpa replay. Klik eksplisit
+       (Analisa AI / TF) tetap beranimasi walau prefers-reduced-motion;
+       autoplay mount menghormatinya. opts.animate=false -> selalu final. */
     function reducedMotion() {
       try {
         return !!(global.matchMedia &&
@@ -2186,7 +2209,9 @@
     });
 
     fetchPaperStatus(true);
-    loadCandles(state.tf).then(function (candles) {
+    var initialSeq = state.loadSeq;
+    loadCandles(state.tf, initialSeq).then(function (candles) {
+      if (initialSeq !== state.loadSeq) return; // user sudah ganti TF
       state.candles = candles;
       draw();
       // Autoplay animasi drawing sekali saat pertama tampil, supaya gaya
@@ -2216,8 +2241,13 @@
         refreshing = true;
         fetchPaperStatus(false);
         var before = candleSignature(state.candles);
-        loadCandles(state.tf).then(function (candles) {
+        var refreshSeq = state.loadSeq;
+        var refreshTf = state.tf;
+        loadCandles(refreshTf, refreshSeq).then(function (candles) {
           refreshing = false;
+          // User ganti TF saat refresh berjalan: hasil refresh TF lama
+          // dibuang, animasi TF baru tidak diganggu.
+          if (refreshSeq !== state.loadSeq || refreshTf !== state.tf) return;
           if (candleSignature(candles) === before) return;
           if (state.anim) cancelAnimation(); // data baru: lompat ke final
           // Zoom: bila jendela menempel bar terakhir, ikuti candle baru
@@ -2244,6 +2274,7 @@
       zoomOut: function () { zoomBy(1.33); },
       resetZoom: resetZoom,
       destroy: function () {
+        state.loadSeq++; // muatan yang masih terbang tidak diterapkan lagi
         cancelAnimation();
         if (refreshTimer) clearInterval(refreshTimer);
         refreshTimer = null;
