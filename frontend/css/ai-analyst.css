@@ -40,7 +40,15 @@
 .maa-steps li.is-done::before{content:"✓";color:var(--maa-green)}
 .maa-chart-wrap{margin-top:12px;border:1px solid var(--maa-line);border-radius:12px;
   overflow:hidden;background:var(--maa-bg)}
-.maa-canvas{display:block;width:100%;touch-action:pan-y}
+.maa-zoom{align-items:center}
+.maa-zoom-btn{min-width:42px;padding:9px 10px;font-size:15px;line-height:1}
+.maa-zoom-btn:last-of-type{font-size:12px}
+.maa-view-hint{font:11px ui-monospace,monospace;color:var(--maa-muted);white-space:nowrap}
+/* touch-action:none — seret/cubit di atas chart = pan/zoom (JS), bukan
+   scroll halaman; scroll tetap bisa dari area di luar chart. */
+.maa-canvas{display:block;width:100%;touch-action:none;cursor:grab}
+.maa-canvas.is-panning{cursor:grabbing}
+.maa-canvas:focus-visible{outline:2px solid var(--maa-cyan);outline-offset:-2px}
 .maa-readout{font:11px ui-monospace,monospace;color:#9db8c6;padding:8px 10px;
   border-top:1px solid rgba(90,135,158,.16);min-height:32px;line-height:1.5}
 .maa-panel{display:grid;gap:10px;margin-top:12px;transition:opacity .45s ease}
@@ -69,6 +77,13 @@
   border-top:1px solid rgba(90,135,158,.14);padding:6px 0}
 .maa-candidates li span:last-child{color:var(--maa-muted);font-size:12px}
 .maa-wait{border-color:rgba(245,196,81,.4)}
+.maa-paper{border-color:rgba(177,140,255,.45)}
+.maa-paper-badge{margin-left:auto;font:800 11px system-ui,sans-serif;letter-spacing:.6px;
+  border-radius:999px;padding:4px 10px;border:1px solid var(--maa-line)}
+.maa-paper-badge.is-same{background:rgba(46,189,133,.16);color:#8ff0c6;border-color:rgba(46,189,133,.5)}
+.maa-paper-badge.is-shift{background:rgba(245,196,81,.14);color:#ffd98a;border-color:rgba(245,196,81,.5)}
+.maa-paper-badge.is-opposite{background:rgba(229,72,77,.16);color:#ff9aa5;border-color:rgba(229,72,77,.55)}
+.maa-paper-badge.is-wait{background:rgba(127,152,169,.16);color:#c4d8e4}
 .maa-disclaimer{font-size:11px;line-height:1.6;color:#64798b;margin:12px 2px 0}
 @media(max-width:620px){
   .maa{padding:11px;border-radius:13px}

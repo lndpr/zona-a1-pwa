@@ -700,6 +700,29 @@
     return result;
   }
 
+  /* ---- status paper terbuka vs sinyal chart terkini ----
+     Paper adalah snapshot saat trade idea pertama tercatat (satu posisi
+     terbuka per timeframe); chart dianalisa ulang tiap refresh, jadi
+     keduanya wajar berbeda. Helper murni ini dipakai panel + gambar
+     chart, dan diuji unit. */
+  function paperFloatingR(paper, price) {
+    if (!paper || !isNum(paper.entry) || !isNum(paper.stop) || !isNum(price)) return null;
+    var risk = Math.abs(paper.entry - paper.stop);
+    if (!(risk > 0)) return null;
+    var dir = paper.bias === 'SELL' ? -1 : 1;
+    return dir * (price - paper.entry) / risk;
+  }
+  function comparePaper(paper, trade, patternName) {
+    if (!paper) return null;
+    if (!trade) return { code: 'CHART_WAIT', label: 'CHART WAIT' };
+    if (trade.bias !== paper.bias) return { code: 'BEDA_ARAH', label: 'BEDA ARAH' };
+    var risk = Math.abs(paper.entry - paper.stop);
+    var samePattern = !!patternName && patternName === paper.pattern;
+    var entryClose = risk > 0 && Math.abs(trade.entry - paper.entry) <= 0.1 * risk;
+    if (samePattern && entryClose) return { code: 'SAMA', label: 'SAMA' };
+    return { code: 'SEARAH_GESER', label: 'SEARAH, ANGKA GESER' };
+  }
+
   /* ================= UI / renderer canvas ================= */
 
   var TF_MINUTES = { M1: 1, M5: 5, M15: 15, M30: 30, H1: 60 };
@@ -737,6 +760,9 @@
       layers: { pola: true, zona: true, swing: true, ema: true, rsi: true, sr: true, fibo: true, smc: true, bb: false, macd: false },
       zona: null,
       hoverI: null,
+      // Viewport zoom/pan: {start, end} indeks candle terlihat [start, end).
+      // null = jendela bawaan (bar terakhir, 120 di HP / 170 di layar lebar).
+      view: null,
       anim: null,
       sourceLabel: opts.sourceLabel || '',
       busy: false,
@@ -744,7 +770,12 @@
       // tidak basi. Gerbang pencatatan paper trade: data demo/basi
       // tidak boleh pernah tercatat sebagai performa.
       dataLive: false,
-      paperKeys: {}
+      paperKeys: {},
+      // Status paper terbuka dari server (semua TF; panel menyaring TF
+      // aktif). paperLoaded=false sampai fetch pertama berhasil.
+      paperTrades: [],
+      paperLoaded: false,
+      paperLastFetch: 0
     };
 
     root.innerHTML = '';
@@ -786,10 +817,27 @@
       });
       layerGroup.appendChild(b);
     });
+    var zoomGroup = el('div', 'maa-group maa-zoom');
+    zoomGroup.setAttribute('role', 'group');
+    zoomGroup.setAttribute('aria-label', 'Zoom chart');
+    [['−', 'Perkecil chart', function () { zoomBy(1.33); }],
+     ['+', 'Perbesar chart', function () { zoomBy(0.75); }],
+     ['Reset', 'Reset zoom', function () { resetZoom(); }]].forEach(function (spec) {
+      var b = el('button', 'maa-btn maa-zoom-btn', spec[0]);
+      b.type = 'button';
+      b.setAttribute('aria-label', spec[1]);
+      b.title = spec[1];
+      b.addEventListener('click', spec[2]);
+      zoomGroup.appendChild(b);
+    });
+    var viewHint = el('span', 'maa-view-hint', '');
+    viewHint.setAttribute('aria-live', 'polite');
+    zoomGroup.appendChild(viewHint);
     var analyzeBtn = el('button', 'maa-btn maa-analyze', 'Analisa AI');
     analyzeBtn.type = 'button';
     analyzeBtn.addEventListener('click', function () { runAnalysis(true, true); });
-    controls.appendChild(tfGroup); controls.appendChild(layerGroup); controls.appendChild(analyzeBtn);
+    controls.appendChild(tfGroup); controls.appendChild(layerGroup);
+    controls.appendChild(zoomGroup); controls.appendChild(analyzeBtn);
 
     var stepsBox = el('ol', 'maa-steps');
     stepsBox.setAttribute('aria-live', 'polite');
@@ -798,7 +846,10 @@
     var chartWrap = el('div', 'maa-chart-wrap');
     var canvas = el('canvas', 'maa-canvas');
     canvas.setAttribute('role', 'img');
-    canvas.setAttribute('aria-label', 'Chart candlestick ' + state.symbol + ' dengan gambar pola teknikal otomatis');
+    canvas.setAttribute('tabindex', '0');
+    canvas.setAttribute('aria-label', 'Chart candlestick ' + state.symbol +
+      ' dengan gambar pola teknikal otomatis. Roda mouse atau cubit untuk zoom, ' +
+      'seret untuk geser, klik dua kali untuk reset zoom, tombol + - 0 di keyboard.');
     var readout = el('div', 'maa-readout', 'Sentuh / arahkan ke candle untuk detail OHLC.');
     chartWrap.appendChild(canvas); chartWrap.appendChild(readout);
 
@@ -886,6 +937,7 @@
       if (state.anim) cancelAnimation();
       else if (state.busy) return;
       state.tf = tf;
+      fetchPaperStatus(true); // status paper TF baru, lewati throttle
       badge.textContent = state.symbol + ' • ' + tf;
       tfGroup.querySelectorAll('button').forEach(function (b) {
         var on = b.dataset.tf === tf;
@@ -894,6 +946,8 @@
       });
       loadCandles(tf).then(function (candles) {
         state.candles = candles;
+        state.view = null; // ganti TF/sumber data: zoom kembali ke bawaan
+        state.hoverI = null;
         runAnalysis(false);
       });
     }
@@ -969,6 +1023,9 @@
           // Server menolak karena data basi/entry bergeser: izinkan coba
           // lagi pada analisa berikutnya dengan harga yang lebih baru.
           if (r && (r.status === 409 || r.status === 422)) delete state.paperKeys[key];
+          // Segarkan status paper terbuka agar ide yang baru tercatat
+          // (atau yang sudah terbuka) langsung tampil di panel chart.
+          else if (r && r.ok) fetchPaperStatus(true);
         }).catch(function (e) {
           delete state.paperKeys[key];
           if (typeof console !== 'undefined' && console.debug) {
@@ -976,6 +1033,55 @@
           }
         });
       } catch (e) { /* pencatatan tidak boleh mengganggu analisa */ }
+    }
+    /* Status paper terbuka untuk panel chart: GET /api/ai-performance
+       (endpoint diturunkan dari apiUrl seperti record; override via
+       opts.paperStatusUrl, matikan via opts.paperStatus=false).
+       Fire-and-forget, kegagalan diam. Demo tidak pernah fetch.
+       Throttle 20 detik kecuali force (mount/ganti TF/setelah record). */
+    function paperStatusUrl() {
+      if (opts.paperStatusUrl) return opts.paperStatusUrl;
+      if (!opts.apiUrl) return null;
+      var url = String(opts.apiUrl).replace(/\/api\/candles.*$/,
+        '/api/ai-performance?symbol=' + encodeURIComponent(state.symbol));
+      return url === String(opts.apiUrl) ? null : url;
+    }
+    function currentPaper() {
+      for (var i = 0; i < state.paperTrades.length; i++) {
+        if (state.paperTrades[i].tf === state.tf) return state.paperTrades[i];
+      }
+      return null;
+    }
+    function fetchPaperStatus(force) {
+      try {
+        if (opts.demoOnly || opts.paperStatus === false) return;
+        if (typeof fetch !== 'function') return;
+        var now = Date.now();
+        if (!force && now - state.paperLastFetch < 20000) return;
+        var url = paperStatusUrl();
+        if (!url) return;
+        state.paperLastFetch = now;
+        fetch(url, { cache: 'no-store' }).then(function (r) {
+          if (!r || !r.ok) throw new Error('HTTP ' + (r && r.status));
+          return r.json();
+        }).then(function (data) {
+          var list = data && Array.isArray(data.open_trades) ? data.open_trades : [];
+          state.paperTrades = list.filter(function (p) {
+            return p && p.tf && (p.bias === 'BUY' || p.bias === 'SELL') &&
+              isNum(+p.entry) && isNum(+p.stop) && isNum(+p.target);
+          }).map(function (p) {
+            return {
+              tf: p.tf, bias: p.bias, pattern: p.pattern || '',
+              entry: +p.entry, stop: +p.stop, target: +p.target,
+              rr: isNum(+p.rr) ? +p.rr : null,
+              score: p.score, entry_t: isNum(+p.entry_t) ? +p.entry_t : null
+            };
+          });
+          state.paperLoaded = true;
+          if (state.analysis) renderPanel();
+          draw(state.anim ? state.anim.progress : 1);
+        }).catch(function () { /* status paper gagal dimuat: diam saja */ });
+      } catch (e) { /* tidak boleh mengganggu chart */ }
     }
     function runAnalysis(animate, explicit) {
       if (state.busy) {
@@ -986,6 +1092,7 @@
       state.analysis = analyze(state.candles);
       state.zona = computeZona(state.candles);
       maybeRecordPaper();
+      fetchPaperStatus(false);
       var duration = isNum(opts.animationMs) ? clamp(opts.animationMs, 0, 10000) : 3000;
       // Klik eksplisit user selalu beranimasi (dia yang meminta);
       // autoplay load awal menghormati prefers-reduced-motion.
@@ -1057,6 +1164,58 @@
       }
     }
 
+    /* ---------- viewport zoom/pan ----------
+       Jendela candle terlihat [start, end). Bawaan (view=null): bar
+       terakhir sebanyak 120 (HP) / 170 (layar lebar) seperti sebelum ada
+       zoom; Reset kembali ke situ. Zoom keluar bisa sampai semua bar,
+       zoom masuk minimal 24 bar. Jangkar tombol = tepi kanan (bar
+       terakhir tetap terlihat, konvensi chart trading); roda mouse =
+       bar di bawah kursor; cubit = bar di titik tengah cubitan. */
+    var MIN_VIEW_BARS = 24;
+    function effectiveView() {
+      var total = state.candles.length;
+      if (!total) return { start: 0, end: 0, count: 0, total: 0 };
+      var wrapW = chartWrap.clientWidth || 360;
+      var minCount = Math.min(MIN_VIEW_BARS, total);
+      var count = state.view
+        ? clamp(Math.round(state.view.end - state.view.start), minCount, total)
+        : Math.min(total, wrapW < 520 ? 120 : 170);
+      var end = state.view ? clamp(Math.round(state.view.end), count, total) : total;
+      return { start: end - count, end: end, count: count, total: total };
+    }
+    function applyView(start, count) {
+      var total = state.candles.length;
+      if (!total) return;
+      count = clamp(Math.round(count), Math.min(MIN_VIEW_BARS, total), total);
+      start = clamp(Math.round(start), 0, total - count);
+      state.view = { start: start, end: start + count };
+      draw(state.anim ? state.anim.progress : 1);
+    }
+    function zoomBy(factor, anchorIdx, baseView) {
+      var v = baseView || effectiveView();
+      if (!v.total) return;
+      var newCount = clamp(Math.round(v.count * factor),
+        Math.min(MIN_VIEW_BARS, v.total), v.total);
+      var anchor = anchorIdx == null ? v.end : anchorIdx;
+      var frac = v.count ? (anchor - v.start) / v.count : 1;
+      applyView(Math.round(anchor - frac * newCount), newCount);
+    }
+    function resetZoom() {
+      state.view = null;
+      draw(state.anim ? state.anim.progress : 1);
+    }
+    function updateViewHint(v) {
+      if (!v.total) { viewHint.textContent = ''; return; }
+      var fmtDay = function (t) {
+        return new Date(t).toLocaleDateString('id-ID',
+          { day: '2-digit', month: 'short', timeZone: 'Asia/Jakarta' });
+      };
+      var text = v.count + ' bar • ' + fmtDay(state.candles[v.start].t) +
+        ' – ' + fmtDay(state.candles[v.end - 1].t) +
+        (v.end < v.total ? ' • riwayat' : '');
+      if (viewHint.textContent !== text) viewHint.textContent = text;
+    }
+
     /* ---------- gambar chart ---------- */
     // Sub-progress satu fase animasi, dengan easing easeInOut.
     function phase(p, from, to) {
@@ -1107,9 +1266,13 @@
         ctx.fillText('Tidak ada data candle.', 16, 32);
         return;
       }
-      var future = 20;
-      var visible = Math.min(candles.length, wrapW < 520 ? 120 : 170);
-      var start = candles.length - visible;
+      var view = effectiveView();
+      var start = view.start, end = view.end, visible = view.count;
+      var atLatest = end >= candles.length;
+      updateViewHint(view);
+      // Ruang proyeksi di kanan menyusut mengikuti zoom agar saat zoom
+      // masuk penuh (24 bar) chart tidak separuh kosong.
+      var future = clamp(Math.round(visible / 6), 4, 20);
       var axisW = 62, timeH = 20, padL = 6, padT = 10;
       var plotW = wrapW - axisW - padL;
       var paneCount = (state.layers.rsi ? 1 : 0) + (state.layers.macd ? 1 : 0);
@@ -1121,13 +1284,26 @@
       var stepX = plotW / (visible + future);
       var x = function (i) { return padL + (i - start + 0.5) * stepX; };
 
+      // Skala harga dari bar yang TERLIHAT saja. Level trade ikut masuk
+      // skala hanya bila jendela menempel bar terakhir (trade idea ada di
+      // sana); saat menggeser ke riwayat, skala murni bar terlihat agar
+      // candle lama tidak gepeng oleh target/stop yang jauh.
       var minP = Infinity, maxP = -Infinity, i, c;
-      for (i = start; i < candles.length; i++) {
+      for (i = start; i < end; i++) {
         minP = Math.min(minP, candles[i].l); maxP = Math.max(maxP, candles[i].h);
       }
-      if (a && a.trade && state.layers.pola) {
+      if (a && a.trade && state.layers.pola && atLatest) {
         minP = Math.min(minP, a.trade.stop, a.trade.target);
         maxP = Math.max(maxP, a.trade.stop, a.trade.target);
+      }
+      // Garis paper terbuka yang beda dari sinyal chart: levelnya ikut
+      // masuk skala agar tidak terpotong clip (hanya di tepi terbaru).
+      var paper = currentPaper();
+      var paperCmp = paper && a ? comparePaper(paper, a.trade, a.top && a.top.name) : null;
+      var showPaperLines = !!(paper && atLatest && paperCmp && paperCmp.code !== 'SAMA');
+      if (showPaperLines) {
+        minP = Math.min(minP, paper.stop, paper.target);
+        maxP = Math.max(maxP, paper.stop, paper.target);
       }
       var padP = (maxP - minP) * 0.07 || 1;
       minP -= padP; maxP += padP;
@@ -1144,15 +1320,22 @@
       }
       // sumbu waktu
       ctx.fillStyle = '#64798b';
-      var labelEvery = Math.ceil(visible / (wrapW < 520 ? 4 : 6));
-      for (i = start; i < candles.length; i += labelEvery) {
+      var labelEvery = Math.max(1, Math.ceil(visible / (wrapW < 520 ? 4 : 6)));
+      for (i = start; i < end; i += labelEvery) {
         var d = new Date(candles[i].t);
         var lab = d.toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Jakarta' });
-        ctx.fillText(lab, Math.min(x(i) - 18, padL + plotW - 52), cssH - 6);
+        ctx.fillText(lab, clamp(x(i) - 18, padL, padL + plotW - 52), cssH - 6);
       }
 
       var lastI = candles.length - 1;
-      if (state.layers.zona && state.zona) drawZona(ctx, state.zona, x, y, start, lastI, padL, plotW, padT, plotH, minP, maxP, phase(p3, 0, 0.7));
+      // Semua gambar plot di-clip ke persegi plot: garis pola/fibo/zona/
+      // label tidak boleh tumpah ke sumbu harga, pane, atau sumbu waktu
+      // saat zoom/pan. Label sumbu & harga terakhir digambar di luar clip.
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padL, padT, plotW, plotH);
+      ctx.clip();
+      if (state.layers.zona && state.zona) drawZona(ctx, state.zona, x, y, start, end - 1, padL, plotW, padT, plotH, minP, maxP, phase(p3, 0, 0.7));
       var zones = global.MATARY_AI_ZONES;
       if (Array.isArray(zones)) {
         zones.forEach(function (z) {
@@ -1176,7 +1359,7 @@
 
       // candle
       var bw = Math.max(1, Math.min(9, stepX * 0.68));
-      for (i = start; i < candles.length; i++) {
+      for (i = start; i < end; i++) {
         c = candles[i];
         var up = c.c >= c.o;
         ctx.strokeStyle = up ? '#2ebd85' : '#e5484d';
@@ -1197,8 +1380,8 @@
       }
 
       if (a && state.layers.ema) {
-        drawLine(ctx, a.ema20, start, x, y, '#f5c451', 1.2, p1);
-        drawLine(ctx, a.ema50, start, x, y, '#39e8ff', 1.2, p1);
+        drawLine(ctx, a.ema20, start, end, x, y, '#f5c451', 1.2, p1);
+        drawLine(ctx, a.ema50, start, end, x, y, '#39e8ff', 1.2, p1);
         ctx.globalAlpha = p1;
         ctx.fillStyle = '#f5c451'; ctx.fillText('EMA20', padL + 6, padT + 12);
         ctx.fillStyle = '#39e8ff'; ctx.fillText('EMA50', padL + 52, padT + 12);
@@ -1207,9 +1390,9 @@
 
       if (a && state.layers.bb && a.bollinger) {
         var bbProg = phase(p3, 0, 0.8);
-        drawLine(ctx, a.bollinger.upper, start, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
-        drawLine(ctx, a.bollinger.mid, start, x, y, 'rgba(241,197,107,.4)', 1, bbProg);
-        drawLine(ctx, a.bollinger.lower, start, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
+        drawLine(ctx, a.bollinger.upper, start, end, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
+        drawLine(ctx, a.bollinger.mid, start, end, x, y, 'rgba(241,197,107,.4)', 1, bbProg);
+        drawLine(ctx, a.bollinger.lower, start, end, x, y, 'rgba(241,197,107,.75)', 1, bbProg);
         ctx.globalAlpha = bbProg;
         ctx.fillStyle = '#f1c56b'; ctx.fillText('BB20', padL + 104, padT + 12);
         ctx.globalAlpha = 1;
@@ -1221,7 +1404,7 @@
       }
 
       if (a && state.layers.swing && p2 > 0) {
-        var visSwings = a.swings.filter(function (sw) { return sw.i >= start; });
+        var visSwings = a.swings.filter(function (sw) { return sw.i >= start && sw.i < end; });
         // Garis zigzag penghubung digambar progresif mengikuti marker.
         if (visSwings.length > 1) {
           var segTotal = visSwings.length - 1;
@@ -1259,50 +1442,62 @@
         drawFibo(ctx, a, x, y, start, padL, plotW, minP, maxP, phase(p3, 0.15, 1));
       }
       if (a && state.layers.pola && a.candlePatterns) {
-        drawCandlePatterns(ctx, a, candles, x, y, start, phase(prog, 0.4, 0.75));
+        drawCandlePatterns(ctx, a, candles, x, y, start, end, phase(prog, 0.4, 0.75));
       }
       if (a && state.layers.smc && a.smc && a.smc.sweep) {
-        drawSweep(ctx, a.smc.sweep, x, y, start, phase(p3, 0.5, 1));
+        drawSweep(ctx, a.smc.sweep, x, y, start, end, phase(p3, 0.5, 1));
       }
 
-      if (a && a.trade && state.layers.pola) drawTrade(ctx, a, x, y, lastI, future, padL, plotW, p4);
+      // Trade idea menempel di bar terakhir: hanya digambar bila jendela
+      // mencapai bar terakhir, agar labelnya tidak melayang saat pan.
+      if (a && a.trade && state.layers.pola && atLatest) drawTrade(ctx, a, x, y, lastI, future, padL, plotW, p4);
+      if (showPaperLines) drawPaperLines(ctx, paper, padL, plotW, y, p4);
 
-      // harga terakhir
+      // harga terakhir (garis di dalam clip, label sumbu di luar clip;
+      // disembunyikan bila harga terakhir di luar skala bar terlihat)
       var lp = candles[lastI].c;
-      ctx.strokeStyle = 'rgba(214,229,238,.45)';
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath(); ctx.moveTo(padL, y(lp)); ctx.lineTo(padL + plotW, y(lp)); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = '#0f2038';
-      ctx.fillRect(padL + plotW + 2, y(lp) - 9, axisW - 4, 18);
-      ctx.fillStyle = '#e9faff';
-      ctx.fillText(fmt(lp), padL + plotW + 6, y(lp) + 3);
-
-      if (rsiH && a) drawRsi(ctx, a, start, x, padL, plotW, padT + plotH + 14, rsiH, p1);
-      if (macdH && a && a.macd) {
-        drawMacd(ctx, a, start, x, padL, plotW,
-          padT + plotH + 14 + (rsiH ? rsiH + 14 : 0), macdH, p1);
+      var lpVisible = lp >= minP && lp <= maxP;
+      if (lpVisible) {
+        ctx.strokeStyle = 'rgba(214,229,238,.45)';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath(); ctx.moveTo(padL, y(lp)); ctx.lineTo(padL + plotW, y(lp)); ctx.stroke();
+        ctx.setLineDash([]);
       }
 
       // Ujung pena bercahaya di kepala garis yang sedang digambar.
       (state._penTips || []).forEach(function (tip) { penTip(ctx, tip, tip.color); });
 
-      if (state.hoverI != null && state.hoverI >= start && state.hoverI <= lastI) {
+      if (state.hoverI != null && state.hoverI >= start && state.hoverI < end) {
         ctx.strokeStyle = 'rgba(214,229,238,.35)';
         ctx.beginPath(); ctx.moveTo(x(state.hoverI), padT); ctx.lineTo(x(state.hoverI), padT + plotH); ctx.stroke();
       }
-      state._geom = { start: start, stepX: stepX, padL: padL, plotW: plotW };
+      ctx.restore(); // lepas clip plot
+
+      if (lpVisible) {
+        ctx.fillStyle = '#0f2038';
+        ctx.fillRect(padL + plotW + 2, clamp(y(lp) - 9, padT, padT + plotH - 18), axisW - 4, 18);
+        ctx.fillStyle = '#e9faff';
+        ctx.fillText(fmt(lp), padL + plotW + 6, clamp(y(lp) + 3, padT + 12, padT + plotH - 6));
+      }
+
+      if (rsiH && a) drawRsi(ctx, a, start, end, x, padL, plotW, padT + plotH + 14, rsiH, p1);
+      if (macdH && a && a.macd) {
+        drawMacd(ctx, a, start, end, x, padL, plotW,
+          padT + plotH + 14 + (rsiH ? rsiH + 14 : 0), macdH, p1);
+      }
+      state._geom = { start: start, end: end, count: visible, total: candles.length, stepX: stepX, padL: padL, plotW: plotW };
     }
 
-    function drawLine(ctx, arr, start, x, y, color, width, prog) {
+    function drawLine(ctx, arr, start, end, x, y, color, width, prog) {
       if (!arr) return;
       var pr = prog == null ? 1 : prog;
       if (pr <= 0) return;
+      end = Math.min(end == null ? arr.length : end, arr.length);
       ctx.strokeStyle = color; ctx.lineWidth = width;
       ctx.beginPath();
       var started = false;
-      var maxI = start + pr * (arr.length - 1 - start);
-      for (var i = start; i < arr.length; i++) {
+      var maxI = start + pr * (end - 1 - start);
+      for (var i = start; i < end; i++) {
         if (arr[i] == null) continue;
         if (i > maxI) {
           // interpolasi segmen terakhir agar ujung garis mulus
@@ -1401,7 +1596,8 @@
         ctx.globalAlpha = lp;
         ctx.fillStyle = '#d9c8ff';
         ctx.font = 'bold 11px system-ui, sans-serif';
-        ctx.fillText(p.name + ' • skor ' + p.score, x(fromI) + 4,
+        ctx.fillText(p.name + ' • skor ' + p.score,
+          clamp(x(fromI) + 4, padL + 4, Math.max(padL + 4, padL + plotW - 160)),
           Math.max(16, y(lineAt(p.upper, fromI)) - 8) + (1 - lp) * 6);
         ctx.globalAlpha = 1;
         ctx.font = '10px ui-monospace, monospace';
@@ -1446,6 +1642,38 @@
     }
 
 
+    /* Garis entry/stop/target paper terbuka: tipis, putus-putus, warna
+       redup, label PAPER di kiri — beda jelas dari garis trade chart
+       (solid, label kanan). Hanya digambar bila beda dari sinyal chart
+       (badge != SAMA) dan jendela menempel bar terakhir; ikut fase 4
+       animasi. Tanpa toggle: selalu tampil samar. */
+    function drawPaperLines(ctx, p, padL, plotW, y, prog) {
+      var pr = prog == null ? 1 : prog;
+      if (pr <= 0 || !p) return;
+      var x1 = padL + plotW;
+      ctx.save();
+      ctx.setLineDash([3, 5]);
+      ctx.lineWidth = 1;
+      [['PAPER ENTRY ' + fmt(p.entry), p.entry, 'rgba(214,229,238,.75)', phase(pr, 0.1, 0.65)],
+       ['PAPER STOP ' + fmt(p.stop), p.stop, 'rgba(255,154,165,.8)', phase(pr, 0.3, 0.85)],
+       ['PAPER TARGET ' + fmt(p.target), p.target, 'rgba(143,240,198,.8)', phase(pr, 0.5, 1)]]
+      .forEach(function (row) {
+        if (row[3] <= 0) return;
+        ctx.strokeStyle = row[2];
+        ctx.globalAlpha = 0.85;
+        partialSeg(ctx, padL, y(row[1]), x1, y(row[1]), row[3]);
+        var la = phase(row[3], 0.7, 1);
+        if (la > 0) {
+          ctx.globalAlpha = la;
+          ctx.fillStyle = row[2];
+          ctx.font = 'bold 9px ui-monospace, monospace';
+          ctx.fillText(row[0], padL + 6, y(row[1]) - 3);
+        }
+      });
+      ctx.restore();
+      ctx.font = '10px ui-monospace, monospace';
+    }
+
     function drawFibo(ctx, a, x, y, start, padL, plotW, minP, maxP, prog) {
       var pr = prog == null ? 1 : prog;
       if (pr <= 0 || !a.fibo) return;
@@ -1478,6 +1706,7 @@
       if (!box) return;
       var x1 = Math.max(padL, x(Math.max(box.startI != null ? box.startI : box.i, start)));
       var x2 = padL + plotW;
+      if (x1 >= x2) return; // kotak mulai setelah jendela terlihat
       var w = (x2 - x1) * prog;
       if (w <= 0) return;
       ctx.fillStyle = fill;
@@ -1510,9 +1739,9 @@
       }
     }
 
-    function drawSweep(ctx, sweep, x, y, start, prog) {
+    function drawSweep(ctx, sweep, x, y, start, end, prog) {
       var pr = prog == null ? 1 : prog;
-      if (pr <= 0 || sweep.i < start) return;
+      if (pr <= 0 || sweep.i < start || sweep.i >= end) return;
       var cx = x(sweep.i), cy = y(sweep.level);
       var r = 5 * (0.4 + 0.6 * pr);
       ctx.save();
@@ -1529,10 +1758,10 @@
       ctx.font = '10px ui-monospace, monospace';
     }
 
-    function drawCandlePatterns(ctx, a, candles, x, y, start, prog) {
+    function drawCandlePatterns(ctx, a, candles, x, y, start, end, prog) {
       var pr = prog == null ? 1 : prog;
       if (pr <= 0) return;
-      var list = (a.candlePatterns || []).filter(function (cp) { return cp.i >= start; });
+      var list = (a.candlePatterns || []).filter(function (cp) { return cp.i >= start && cp.i < end; });
       ctx.font = 'bold 10px system-ui, sans-serif';
       list.forEach(function (cp, idx) {
         var local = phase(pr, idx / Math.max(1, list.length), (idx + 1) / Math.max(1, list.length));
@@ -1551,13 +1780,16 @@
       ctx.font = '10px ui-monospace, monospace';
     }
 
-    function drawMacd(ctx, a, start, x, yUnused, padL, plotW, top, height, prog) {
+    function drawMacd(ctx, a, start, end, x, padL, plotW, top, height, prog) {
       var pr = prog == null ? 1 : prog;
       var m = a.macd;
+      end = Math.min(end, m.hist.length);
       ctx.fillStyle = 'rgba(15,32,56,.55)';
       ctx.fillRect(padL, top, plotW, height);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(padL, top, plotW, height); ctx.clip();
       var maxAbs = 0, i;
-      for (i = start; i < m.hist.length; i++) {
+      for (i = start; i < end; i++) {
         [m.line[i], m.signal[i], m.hist[i]].forEach(function (v) {
           if (v != null) maxAbs = Math.max(maxAbs, Math.abs(v));
         });
@@ -1571,10 +1803,10 @@
       ctx.fillStyle = '#39e8ff';
       ctx.fillText('MACD ' + fmt(m.macdVal) + ' / Signal ' + fmt(m.signalVal) +
         ' / Hist ' + fmt(m.histVal), padL + 6, top + 12);
-      if (pr <= 0) return;
-      var maxI = start + pr * (m.hist.length - 1 - start);
-      var bw = Math.max(1, Math.min(6, (plotW / Math.max(1, m.hist.length - start)) * 0.6));
-      for (i = start; i < m.hist.length && i <= maxI; i++) {
+      if (pr <= 0) { ctx.restore(); return; }
+      var maxI = start + pr * (end - 1 - start);
+      var bw = Math.max(1, Math.min(6, (plotW / Math.max(1, end - start)) * 0.6));
+      for (i = start; i < end && i <= maxI; i++) {
         if (m.hist[i] == null) continue;
         ctx.fillStyle = m.hist[i] >= 0 ? 'rgba(46,189,133,.55)' : 'rgba(229,72,77,.55)';
         ctx.fillRect(x(i) - bw / 2, Math.min(zeroY, my(m.hist[i])), bw,
@@ -1586,25 +1818,28 @@
         ctx.strokeStyle = pair[1]; ctx.lineWidth = 1.3;
         ctx.beginPath();
         var started = false;
-        for (var j = start; j < arr.length && j <= maxI; j++) {
+        for (var j = start; j < end && j <= maxI; j++) {
           if (arr[j] == null) continue;
           if (!started) { ctx.moveTo(x(j), my(arr[j])); started = true; }
           else ctx.lineTo(x(j), my(arr[j]));
         }
         ctx.stroke(); ctx.lineWidth = 1;
       });
+      ctx.restore();
     }
 
-    function drawRsi(ctx, a, start, x, padL, plotW, top, height, prog) {
+    function drawRsi(ctx, a, start, end, x, padL, plotW, top, height, prog) {
       var pr = prog == null ? 1 : prog;
+      end = Math.min(end, a.rsiArr.length);
       ctx.fillStyle = 'rgba(15,32,56,.55)';
       ctx.fillRect(padL, top, plotW, height);
       var ry = function (v) { return top + (1 - v / 100) * height; };
+      ctx.save();
+      ctx.beginPath(); ctx.rect(padL, top, plotW, height); ctx.clip();
       [30, 70].forEach(function (v) {
         ctx.strokeStyle = 'rgba(127,152,169,.35)'; ctx.setLineDash([4, 4]);
         ctx.beginPath(); ctx.moveTo(padL, ry(v)); ctx.lineTo(padL + plotW, ry(v)); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.fillStyle = '#7f98a9'; ctx.fillText(String(v), padL + plotW + 6, ry(v) + 3);
       });
       ctx.fillStyle = '#b18cff';
       ctx.fillText('RSI14' + (a.rsi != null ? ' ' + fmt(a.rsi, 1) : ''), padL + 6, top + 12);
@@ -1612,21 +1847,83 @@
         ctx.strokeStyle = '#b18cff'; ctx.lineWidth = 1.3;
         ctx.beginPath();
         var started = false;
-        var maxI = start + pr * (a.rsiArr.length - 1 - start);
-        for (var i = start; i < a.rsiArr.length && i <= maxI; i++) {
+        var maxI = start + pr * (end - 1 - start);
+        for (var i = start; i < end && i <= maxI; i++) {
           if (a.rsiArr[i] == null) continue;
           if (!started) { ctx.moveTo(x(i), ry(a.rsiArr[i])); started = true; }
           else ctx.lineTo(x(i), ry(a.rsiArr[i]));
         }
         ctx.stroke(); ctx.lineWidth = 1;
       }
+      ctx.restore();
+      ctx.fillStyle = '#7f98a9';
+      [30, 70].forEach(function (v) { ctx.fillText(String(v), padL + plotW + 6, ry(v) + 3); });
+    }
+
+    /* Kartu status paper terbuka TF aktif, tepat di bawah trade idea
+       chart, agar beda snapshot paper vs bacaan chart terkini terlihat. */
+    function paperPanelHtml(a) {
+      var head = '<div class="maa-card maa-paper"><div class="maa-trade-head">' +
+        '<strong>Paper Terbuka • ' + esc(state.tf) + '</strong>';
+      if (opts.demoOnly) {
+        return head + '</div><p>Mode demo — paper tidak dicatat.</p></div>';
+      }
+      if (opts.paperStatus === false || !paperStatusUrl()) {
+        return head + '</div><p>Status paper tidak tersedia (endpoint tidak dikonfigurasi).</p></div>';
+      }
+      if (!state.paperLoaded) {
+        return head + '</div><p>Memuat status paper…</p></div>';
+      }
+      var p = currentPaper();
+      if (!p) {
+        var note = 'Tidak ada paper terbuka di ' + esc(state.tf) +
+          ' — trade idea live berikutnya akan tercatat otomatis.';
+        if (a.trade && state.dataLive) {
+          note += ' Chart saat ini punya trade idea; pencatatan bisa tertunda ' +
+            'cooldown setelah paper sebelumnya close.';
+        }
+        return head + '</div><p>' + note + '</p></div>';
+      }
+      var cmp = comparePaper(p, a.trade, a.top && a.top.name);
+      var badgeCls = cmp.code === 'SAMA' ? 'is-same'
+        : cmp.code === 'BEDA_ARAH' ? 'is-opposite'
+        : cmp.code === 'CHART_WAIT' ? 'is-wait' : 'is-shift';
+      var buy = p.bias === 'BUY';
+      var html = head +
+        '<span class="maa-paper-badge ' + badgeCls + '">' + cmp.label + '</span></div>' +
+        '<p><b>' + p.bias + '</b> • ' + esc(p.pattern || 'pola') +
+        (p.entry_t ? ' • tercatat ' + fmtTime(p.entry_t) + ' WIB (umur ~' +
+          fmtAge(Date.now() - p.entry_t) + ')' : '') + '</p>' +
+        '<div class="maa-levels">' +
+        '<div><span>Entry paper</span><b>' + fmt(p.entry) + '</b></div>' +
+        '<div><span>Stop paper</span><b class="is-red">' + fmt(p.stop) + '</b></div>' +
+        '<div><span>Target paper</span><b class="is-green">' + fmt(p.target) + '</b></div>' +
+        '<div><span>R:R paper</span><b>' + (p.rr != null ? fmt(p.rr) : '—') + '</b></div></div>';
+      var lastClose = state.candles.length ? state.candles[state.candles.length - 1].c : null;
+      var floating = state.dataLive ? paperFloatingR(p, lastClose) : null;
+      if (floating != null) {
+        var prog = floating >= 0 && p.rr > 0
+          ? ' • ' + fmt(Math.min(100, floating / p.rr * 100), 0) + '% perjalanan ke target'
+          : floating < 0
+            ? ' • ' + fmt(Math.min(100, Math.abs(floating) * 100), 0) + '% perjalanan ke stop'
+            : '';
+        html += '<p>Floating <b class="' + (floating >= 0 ? 'maa-bull' : 'maa-bear') + '">' +
+          (floating >= 0 ? '+' : '') + fmt(floating) + 'R</b> dari harga terakhir ' +
+          fmt(lastClose) + ' (belum close)' + prog + '.</p>';
+      } else {
+        html += '<p>Floating R tidak dihitung: harga live segar tidak tersedia.</p>';
+      }
+      html += '<p>Paper adalah snapshot saat tercatat; chart analisa ulang tiap refresh. ' +
+        'Sinyal baru tercatat setelah paper ini close.</p></div>';
+      return html;
     }
 
     function renderPanel() {
       var a = state.analysis;
       if (!a || !a.ok) {
         panel.innerHTML = '<div class="maa-card"><strong>Analisa belum bisa jalan.</strong><p>' +
-          esc(a && a.error ? a.error : 'Data candle belum tersedia.') + '</p></div>';
+          esc(a && a.error ? a.error : 'Data candle belum tersedia.') + '</p></div>' +
+          paperPanelHtml({});
         return;
       }
       var html = '';
@@ -1649,6 +1946,7 @@
           (a.sr.resistance ? ' Resistance terdekat ' + fmt(a.sr.resistance.price) + '.' : '') +
           ' Analis tidak memaksakan trade idea kalau bentuk pola / R:R tidak memenuhi syarat.</p></div>';
       }
+      html += paperPanelHtml(a);
       if (state.zona) {
         var z = state.zona;
         var fresh = function (f) {
@@ -1767,17 +2065,28 @@
       panel.innerHTML = html;
     }
 
-    canvas.addEventListener('pointermove', onHover);
-    canvas.addEventListener('pointerdown', onHover);
-    canvas.addEventListener('pointerleave', function () { state.hoverI = null; if (!state.anim) draw(); });
+    /* Interaksi chart: hover/tap = readout OHLC; seret = pan; roda mouse
+       = zoom di kursor; cubit dua jari = zoom di titik tengah; klik dua
+       kali / tombol 0 = reset. Zoom/pan boleh saat animasi drawing jalan
+       (gambar ulang di progress yang sama, rAF tetap lanjut); readout
+       hover menunggu animasi selesai agar tidak melawan loop rAF.
+       touch-action:none di CSS: seret satu jari di atas chart = pan,
+       bukan scroll halaman (scroll tetap bisa dari luar chart). */
+    function pointerPos(ev) {
+      var rect = canvas.getBoundingClientRect();
+      return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+    }
+    function barAtX(px) {
+      var g = state._geom;
+      if (!g) return null;
+      return g.start + (px - g.padL) / g.stepX - 0.5; // indeks float, tengah bar
+    }
     function onHover(ev) {
       if (state.anim) return; // jangan lawan loop rAF animasi drawing
       var g = state._geom;
       if (!g || !state.candles.length) return;
-      var rect = canvas.getBoundingClientRect();
-      var px = ev.clientX - rect.left;
-      var i = g.start + Math.floor((px - g.padL) / g.stepX);
-      i = clamp(i, g.start, state.candles.length - 1);
+      var px = pointerPos(ev).x;
+      var i = clamp(Math.round(barAtX(px)), g.start, g.end - 1);
       state.hoverI = i;
       var c = state.candles[i];
       var rsiVal = state.analysis && state.analysis.rsiArr ? state.analysis.rsiArr[i] : null;
@@ -1785,6 +2094,90 @@
         ' L ' + fmt(c.l) + ' C ' + fmt(c.c) + (rsiVal != null ? ' • RSI ' + fmt(rsiVal, 1) : '');
       draw();
     }
+    var pointers = {};   // pointerId -> {x, y}
+    var pointerCount = 0;
+    var drag = null;     // {id, startX, viewStart, count, moved}
+    var pinch = null;    // {dist, view, anchor}
+    function pinchDist() {
+      var pts = Object.keys(pointers).map(function (k) { return pointers[k]; });
+      if (pts.length < 2) return 0;
+      var dx = pts[0].x - pts[1].x, dy = pts[0].y - pts[1].y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    function pinchMidX() {
+      var pts = Object.keys(pointers).map(function (k) { return pointers[k]; });
+      return pts.length < 2 ? 0 : (pts[0].x + pts[1].x) / 2;
+    }
+    canvas.addEventListener('pointerdown', function (ev) {
+      var pos = pointerPos(ev);
+      var id = ev.pointerId == null ? 'mouse' : ev.pointerId;
+      if (!pointers[id]) pointerCount++;
+      pointers[id] = pos;
+      try {
+        if (canvas.setPointerCapture) canvas.setPointerCapture(ev.pointerId);
+      } catch (e) { /* capture opsional */ }
+      if (pointerCount === 2) {
+        drag = null;
+        pinch = { dist: pinchDist(), view: effectiveView(), anchor: barAtX(pinchMidX()) };
+      } else if (pointerCount === 1) {
+        var v = effectiveView();
+        drag = { id: id, startX: pos.x, viewStart: v.start, count: v.count, moved: false };
+        onHover(ev); // tap langsung menampilkan readout
+      }
+    });
+    canvas.addEventListener('pointermove', function (ev) {
+      var id = ev.pointerId == null ? 'mouse' : ev.pointerId;
+      var pos = pointerPos(ev);
+      if (pointers[id]) pointers[id] = pos;
+      if (pinch && pointerCount >= 2) {
+        var dist = pinchDist();
+        if (dist > 0 && pinch.dist > 0) {
+          zoomBy(pinch.dist / dist, pinch.anchor, pinch.view);
+        }
+        return;
+      }
+      if (drag && drag.id === id && (ev.buttons || ev.pointerType === 'touch')) {
+        var dx = pos.x - drag.startX;
+        if (Math.abs(dx) > 4) drag.moved = true;
+        if (drag.moved) {
+          canvas.classList.add('is-panning');
+          var g = state._geom;
+          if (g && g.stepX > 0) {
+            applyView(drag.viewStart - dx / g.stepX, drag.count);
+          }
+          return;
+        }
+      }
+      if (!drag || !drag.moved) onHover(ev);
+    });
+    function endPointer(ev) {
+      var id = ev.pointerId == null ? 'mouse' : ev.pointerId;
+      if (pointers[id]) { delete pointers[id]; pointerCount--; }
+      if (pointerCount < 2) pinch = null;
+      if (drag && drag.id === id) {
+        if (!drag.moved) onHover(ev); // tap: readout di titik sentuh
+        drag = null;
+        canvas.classList.remove('is-panning');
+      }
+    }
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+    canvas.addEventListener('pointerleave', function () {
+      if (drag && drag.moved) return;
+      state.hoverI = null;
+      if (!state.anim) draw();
+    });
+    canvas.addEventListener('wheel', function (ev) {
+      if (ev.preventDefault) ev.preventDefault();
+      var factor = Math.exp(clamp(ev.deltaY || 0, -120, 120) * 0.0024);
+      zoomBy(factor, barAtX(pointerPos(ev).x));
+    }, { passive: false });
+    canvas.addEventListener('dblclick', function () { resetZoom(); });
+    canvas.addEventListener('keydown', function (ev) {
+      if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); zoomBy(0.75); }
+      else if (ev.key === '-' || ev.key === '_') { ev.preventDefault(); zoomBy(1.33); }
+      else if (ev.key === '0') { ev.preventDefault(); resetZoom(); }
+    });
 
     var resizeTimer = null;
     global.addEventListener('resize', function () {
@@ -1792,6 +2185,7 @@
       resizeTimer = setTimeout(function () { draw(state.anim ? state.anim.progress : 1); }, 120);
     });
 
+    fetchPaperStatus(true);
     loadCandles(state.tf).then(function (candles) {
       state.candles = candles;
       draw();
@@ -1820,12 +2214,21 @@
           if (document.contains && !document.contains(root)) return;
         }
         refreshing = true;
+        fetchPaperStatus(false);
         var before = candleSignature(state.candles);
         loadCandles(state.tf).then(function (candles) {
           refreshing = false;
           if (candleSignature(candles) === before) return;
           if (state.anim) cancelAnimation(); // data baru: lompat ke final
+          // Zoom: bila jendela menempel bar terakhir, ikuti candle baru
+          // (jumlah bar tetap); bila sedang menggeser riwayat, posisi
+          // dipertahankan apa adanya.
+          var oldView = effectiveView();
+          var wasAtLatest = oldView.end >= state.candles.length;
           state.candles = candles;
+          if (state.view && wasAtLatest) {
+            state.view = { start: candles.length - oldView.count, end: candles.length };
+          }
           draw();
           runAnalysis(false);
         }, function () { refreshing = false; });
@@ -1836,6 +2239,10 @@
       setTf: setTf,
       analyze: function () { return runAnalysis(true, true); },
       getState: function () { return state; },
+      getView: function () { return effectiveView(); },
+      zoomIn: function () { zoomBy(0.75); },
+      zoomOut: function () { zoomBy(1.33); },
+      resetZoom: resetZoom,
       destroy: function () {
         cancelAnimation();
         if (refreshTimer) clearInterval(refreshTimer);
@@ -1854,7 +2261,8 @@
     detectFVG: detectFVG, detectOrderBlock: detectOrderBlock,
     liquiditySweep: liquiditySweep, candlePatterns: candlePatterns,
     swingStructure: swingStructure, volatilityRegime: volatilityRegime,
-    buildConfluence: buildConfluence
+    buildConfluence: buildConfluence,
+    paperFloatingR: paperFloatingR, comparePaper: comparePaper
   };
   global.MATARY_AI_ANALYST = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

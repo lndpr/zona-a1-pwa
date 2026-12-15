@@ -1,6 +1,7 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handleCandles } from "./candles-endpoint.js";
 import { handleAiPerformance, evaluateAiPaperTrades } from "./ai-performance-endpoint.js";
+import { ensureSignalsTable } from "./signals-schema.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
 import { handleSiteAnalytics } from "./site-analytics.js";
 import { handleIndicatorAccess, handleIndicatorEvent, handleIndicatorStats } from "./indicator-access.js";
@@ -663,6 +664,9 @@ error:"unauthorized"
 
 
 
+await ensureSignalsTable(env);
+
+
 let body;
 
 
@@ -1038,6 +1042,8 @@ url.pathname === "/api/signals"
 && request.method==="GET"
 ){
 
+await ensureSignalsTable(env);
+
 
 const limit =
 Math.min(
@@ -1081,6 +1087,8 @@ if(
 url.pathname === "/api/trade-calendar"
 && request.method==="GET"
 ){
+
+await ensureSignalsTable(env);
 
 const year =
 Number(url.searchParams.get("year")) ||
@@ -1187,6 +1195,8 @@ url.pathname === "/api/trade-equity"
 && request.method==="GET"
 ){
 
+await ensureSignalsTable(env);
+
 const year =
 Number(url.searchParams.get("year")) ||
 new Date().getFullYear();
@@ -1245,6 +1255,8 @@ if(
 url.pathname === "/api/signals-by-date"
 && request.method==="GET"
 ){
+
+await ensureSignalsTable(env);
 
 const date =
 url.searchParams.get("date");
