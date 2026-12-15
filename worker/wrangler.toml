@@ -55,9 +55,3 @@ crons = ["* * * * *"]
 # EXN_ACCOUNT_ID
 # EXN_GATEWAY_URL (if not set as a non-secret var) OR EXN_ACCESS_POINT
 # API_SECRET, ADMIN_SECRET, VAPID_PUBLIC, VAPID_PRIVATE_JWK, PUSH_ADMIN_TOKEN
-
-# Akses indikator V1/V2 (verifikasi akun Exness via Partnership API) — set lewat `wrangler secret put`:
-#   EXN_PARTNER_API_KEY      key dengan scope Partnership Read-only (kosong -> pakai EXN_API_KEY kalau sudah punya scope itu)
-#   EXN_PARTNER_PRIVATE_KEY  private key key di atas (kosong -> pakai EXN_PRIVATE_KEY)
-#   INDICATOR_V1_URL / INDICATOR_V2_URL   link akses indikator (hanya dikirim setelah akun lolos verifikasi)
-# Var opsional: EXN_PARTNER_HOST (default https://api.exness.com; ambil dari DNS widget Key Management)

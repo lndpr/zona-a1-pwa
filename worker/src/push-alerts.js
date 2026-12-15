@@ -61,8 +61,9 @@ export function ensureSchema(db) {
         db.prepare("CREATE TABLE IF NOT EXISTS zone_trigger_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, triggered INTEGER NOT NULL DEFAULT 0, trigger_price REAL, triggered_at INTEGER, last_seen INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS zone_announcement_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, announced_at INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0)"),
         db.prepare("CREATE TABLE IF NOT EXISTS zone_price_state (symbol TEXT PRIMARY KEY, last_price REAL NOT NULL, updated_at INTEGER NOT NULL)"),
+        db.prepare("CREATE TABLE IF NOT EXISTS market_schedule_state (id INTEGER PRIMARY KEY CHECK(id=1), market_state TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
+        db.prepare("CREATE TABLE IF NOT EXISTS usd_holiday_push_state (event_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS push_last (id INTEGER PRIMARY KEY, title TEXT, body TEXT, tag TEXT, ts INTEGER)"),
-        db.prepare("CREATE TABLE IF NOT EXISTS usd_holiday_push_state (holiday_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"),
       ])
       .then(async () => {
         // Migrasi tabel lama agar zona yang sempat hilang bisa diberi grace period.
@@ -373,97 +374,126 @@ export async function commitNewZoneAndPush(env, db, zones, now = Date.now()) {
   return { announced: zones.length, ...(await sendAll(env, db, subs.map(s => s.endpoint))) };
 }
 
+/* ---------------- market weekend notifications ---------------- */
 
-/* ---------------- USD federal holiday reminder (H-1) ---------------- */
-const USD_HOLIDAY_TZ = "America/New_York";
+// Jadwal mengikuti batas UTC yang sudah dipakai TickWatcher:
+// tutup Jumat 22:30 UTC (Sabtu 05:30 WIB), buka Minggu 20:30 UTC (Senin 03:30 WIB).
+function marketWeekendClosed(ms = Date.now()) {
+  const d = new Date(ms);
+  const day = d.getUTCDay();
+  const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+  if (day === 6) return true;
+  if (day === 5 && mins >= 22 * 60 + 30) return true;
+  if (day === 0 && mins < 20 * 60 + 30) return true;
+  return false;
+}
 
-function nyDateParts(ms) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: USD_HOLIDAY_TZ, year: "numeric", month: "2-digit",
-    day: "2-digit", hour: "2-digit", hourCycle: "h23"
-  }).formatToParts(new Date(ms));
-  const out = {};
-  for (const p of parts) if (p.type !== "literal") out[p.type] = p.value;
-  return { year: +out.year, month: +out.month, day: +out.day, hour: +out.hour };
-}
-function isoDateUTC(d) {
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,"0")}-${String(d.getUTCDate()).padStart(2,"0")}`;
-}
-function nthWeekdayUTC(y,m,w,n) {
-  const first=new Date(Date.UTC(y,m,1));
-  return new Date(Date.UTC(y,m,1+((w-first.getUTCDay()+7)%7)+(n-1)*7));
-}
-function lastWeekdayUTC(y,m,w) {
-  const last=new Date(Date.UTC(y,m+1,0));
-  return new Date(Date.UTC(y,m,last.getUTCDate()-((last.getUTCDay()-w+7)%7)));
-}
-function observedFederalDate(d) {
-  if(d.getUTCDay()===6) return new Date(d.getTime()-86400000);
-  if(d.getUTCDay()===0) return new Date(d.getTime()+86400000);
-  return d;
-}
-function usFederalHolidays(y) {
-  const fixed=(m,d)=>new Date(Date.UTC(y,m,d));
-  const list=[
-    {name:"New Year's Day",date:fixed(0,1),observed:true},
-    {name:"Martin Luther King Jr. Day",date:nthWeekdayUTC(y,0,1,3)},
-    {name:"Washington's Birthday",date:nthWeekdayUTC(y,1,1,3)},
-    {name:"Memorial Day",date:lastWeekdayUTC(y,4,1)},
-    {name:"Juneteenth National Independence Day",date:fixed(5,19),observed:true},
-    {name:"Independence Day",date:fixed(6,4),observed:true},
-    {name:"Labor Day",date:nthWeekdayUTC(y,8,1,1)},
-    {name:"Columbus Day",date:nthWeekdayUTC(y,9,1,2)},
-    {name:"Veterans Day",date:fixed(10,11),observed:true},
-    {name:"Thanksgiving Day",date:nthWeekdayUTC(y,10,4,4)},
-    {name:"Christmas Day",date:fixed(11,25),observed:true}
-  ];
-  return list.map(h=>({name:h.name,date:isoDateUTC(h.observed?observedFederalDate(h.date):h.date)}));
-}
-export async function checkUsdHolidayNotification(env,db,now=Date.now()) {
-  const ny=nyDateParts(now);
-  if(ny.hour<9) return {skipped:"before-09:00-new-york"};
-  const tomorrow=new Date(Date.UTC(ny.year,ny.month-1,ny.day+1));
-  const targetDate=isoDateUTC(tomorrow);
-  let holiday=null;
-  for(const y of [tomorrow.getUTCFullYear()-1,tomorrow.getUTCFullYear(),tomorrow.getUTCFullYear()+1]) {
-    holiday=usFederalHolidays(y).find(h=>h.date===targetDate)||null;
-    if(holiday) break;
+async function checkMarketWeekendNotification(env, db, now = Date.now()) {
+  const nextState = marketWeekendClosed(now) ? "CLOSED" : "OPEN";
+  const previous = await db.prepare("SELECT market_state FROM market_schedule_state WHERE id=1").first();
+
+  // Bootstrap state saja saat pertama deploy; jangan kirim notifikasi palsu di tengah sesi.
+  if (!previous) {
+    await db.prepare("INSERT INTO market_schedule_state (id, market_state, updated_at) VALUES (1, ?, ?)")
+      .bind(nextState, now).run();
+    return { state: nextState, notified: false, reason: "initialized" };
   }
-  if(!holiday) return {skipped:"no-us-federal-holiday-tomorrow",targetDate};
-  const {results:subs}=await db.prepare("SELECT endpoint FROM push_subs").all();
-  if(!subs.length) return {skipped:"no-push-subscribers",holiday:holiday.name,targetDate};
-  const claim=await db.prepare(
-    "INSERT OR IGNORE INTO usd_holiday_push_state (holiday_key,sent_at) VALUES (?,?)"
-  ).bind(targetDate,now).run();
-  if(!claim.meta || claim.meta.changes!==1)
-    return {skipped:"already-sent",holiday:holiday.name,targetDate};
-  const title="USD HOLIDAY WATCH · BESOK";
-  const body=`${holiday.name} jatuh besok (${targetDate}, waktu AS). Yuk pelajari kembali materi di E-Book ZONA A1 sebelum trading. Aktivitas USD dapat lebih sepi; periksa spread dan jadwal XAUUSD broker.`;
-  const tag=`a1-usd-holiday-${targetDate}`;
-  await db.prepare(
-    "INSERT INTO push_last (id,title,body,tag,ts) VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,body=excluded.body,tag=excluded.tag,ts=excluded.ts"
-  ).bind(title,body,tag,now).run();
-  const result=await sendAll(env,db,subs.map(s=>s.endpoint));
-  console.log("USD HOLIDAY H-1 PUSH:",JSON.stringify({holiday:holiday.name,date:targetDate,subscribers:subs.length,...result}));
-  return {sent:true,holiday:holiday.name,targetDate,subscribers:subs.length,...result};
+  if (previous.market_state === nextState) {
+    return { state: nextState, notified: false, reason: "no-transition" };
+  }
+
+  const closed = nextState === "CLOSED";
+  const title = closed ? "MARKET CLOSED · XAUUSD" : "MARKET OPEN · XAUUSD";
+  const body = closed
+    ? "Pasar XAUUSD memasuki jadwal akhir pekan. Notifikasi zona harga akan dilanjutkan setelah pasar buka kembali."
+    : "Pasar XAUUSD memasuki jadwal perdagangan mingguan. Perhatikan spread dan volatilitas saat pembukaan.";
+  const tag = closed ? "a1-market-closed" : "a1-market-open";
+
+  // Simpan status transisi dan isi notifikasi sebelum mengirim push agar cron berikutnya tidak mengulang.
+  await db.batch([
+    db.prepare("UPDATE market_schedule_state SET market_state=?, updated_at=? WHERE id=1").bind(nextState, now),
+    db.prepare("INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts")
+      .bind(title, body, tag, now),
+  ]);
+  const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
+  const delivery = await sendAll(env, db, subs.map((s) => s.endpoint));
+  return { state: nextState, notified: true, subscribers: subs.length, ...delivery };
 }
 
-/* ---------------- cron: Exness WebSocket watchdog only ---------------- */
+
+/* ---------------- USD holiday notifications ---------------- */
+function nthWeekdayOfMonth(year, month, weekday, nth) {
+  const first = new Date(Date.UTC(year, month, 1)).getUTCDay();
+  return 1 + ((weekday - first + 7) % 7) + (nth - 1) * 7;
+}
+function lastWeekdayOfMonth(year, month, weekday) {
+  const last = new Date(Date.UTC(year, month + 1, 0));
+  return last.getUTCDate() - ((last.getUTCDay() - weekday + 7) % 7);
+}
+function observedDate(year, month, day) {
+  const d = new Date(Date.UTC(year, month, day));
+  if (d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
+  if (d.getUTCDay() === 0) d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+function usFederalHolidays(year) {
+  return [
+    { date: observedDate(year, 0, 1), name: "New Year's Day" },
+    { date: new Date(Date.UTC(year, 0, nthWeekdayOfMonth(year, 0, 1, 3))).toISOString().slice(0, 10), name: "Martin Luther King Jr. Day" },
+    { date: new Date(Date.UTC(year, 1, nthWeekdayOfMonth(year, 1, 1, 3))).toISOString().slice(0, 10), name: "Washington's Birthday / Presidents Day" },
+    { date: new Date(Date.UTC(year, 4, lastWeekdayOfMonth(year, 4, 1))).toISOString().slice(0, 10), name: "Memorial Day" },
+    { date: observedDate(year, 5, 19), name: "Juneteenth" },
+    { date: observedDate(year, 6, 4), name: "Independence Day" },
+    { date: new Date(Date.UTC(year, 8, nthWeekdayOfMonth(year, 8, 1, 1))).toISOString().slice(0, 10), name: "Labor Day" },
+    { date: new Date(Date.UTC(year, 9, nthWeekdayOfMonth(year, 9, 1, 2))).toISOString().slice(0, 10), name: "Columbus Day" },
+    { date: observedDate(year, 10, 11), name: "Veterans Day" },
+    { date: new Date(Date.UTC(year, 10, nthWeekdayOfMonth(year, 10, 4, 4))).toISOString().slice(0, 10), name: "Thanksgiving Day" },
+    { date: observedDate(year, 11, 25), name: "Christmas Day" },
+  ].sort((a, b) => a.date.localeCompare(b.date));
+}
+function newYorkClock(ms) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const p = Object.fromEntries(parts.map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, minutes: Number(p.hour) * 60 + Number(p.minute), year: Number(p.year) };
+}
+async function checkUsdHolidayNotification(env, db, now = Date.now()) {
+  const clock = newYorkClock(now);
+  const calendar = [...usFederalHolidays(clock.year - 1), ...usFederalHolidays(clock.year), ...usFederalHolidays(clock.year + 1)];
+  const event = calendar.find(h => {
+    const dayBefore = new Date(Date.parse(h.date + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+    return clock.date === dayBefore && clock.minutes >= 9 * 60;
+  });
+  if (!event) return { notified: false, reason: "no-holiday-eve" };
+  const phase = "h1";
+  const eventKey = `${event.date}:h1`;
+  const claimed = await db.prepare("INSERT OR IGNORE INTO usd_holiday_push_state (event_key, sent_at) VALUES (?, ?)").bind(eventKey, now).run();
+  if (!claimed.meta || claimed.meta.changes !== 1) return { notified: false, reason: "already-sent", event: event.name };
+  const title = "USD HOLIDAY WATCH · BESOK";
+  const body = `${event.name} jatuh besok (${event.date}, waktu AS). Yuk pelajari kembali materi di E-Book ZONA A1 sebelum trading. Aktivitas USD dapat lebih sepi; periksa spread dan jadwal XAUUSD broker.`;
+  await db.prepare(
+    "INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts"
+  ).bind(title, body, `a1-usd-holiday-${event.date}-${phase}`, now).run();
+  const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
+  const delivery = await sendAll(env, db, subs.map(s => s.endpoint));
+  return { notified: true, event: event.name, date: event.date, phase, subscribers: subs.length, ...delivery };
+}
+
+/* ---------------- cron: market schedule + Exness watchdog ---------------- */
 
 export async function runPushAlerts(env) {
-  // VPS-free mode: Exness WebSocket is the only market-price source.
-  // Cron is only a watchdog/bootstrap; it NEVER polls BiQuote or another quote API.
   const db = getDb(env);
   if (!db) return { skipped: "no-db" };
   await ensureSchema(db);
-  const holidayReminder = await checkUsdHolidayNotification(env, db).catch((e) => {
-    console.log("USD HOLIDAY CRON ERROR:", e && e.message);
-    return { error: String((e && e.message) || e) };
-  });
+  const market = await checkMarketWeekendNotification(env, db);
+  const usdHoliday = await checkUsdHolidayNotification(env, db);
   const watcher = await pingWatcher(env, "/ensure");
   return {
     via: "exness-websocket",
-    usdHoliday: holidayReminder,
+    market,
+    usdHoliday,
     configured: Boolean(watcher && watcher.configured),
     connected: Boolean(watcher && watcher.connected),
     tickAgeSec: watcher ? watcher.tickAgeSec : null,

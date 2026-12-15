@@ -356,10 +356,3 @@ diumumkan setelah restart. `node --check` lolos untuk `tick-watcher.js` +
   tidak wajib. `og:url` saat ini menunjuk `lndpr.github.io/zona-a1-pwa/`.
 - `GET /api/push/history` dan `/api/push/last` publik tanpa auth (sama seperti
   sebelumnya) — isinya hanya judul/body alert, bukan data sensitif.
-
-## 2026-12-15 — ZONA A1 AI Hybrid (initial implementation)
-- Added on-demand multi-timeframe technical analysis endpoint `/api/ai-analyze`.
-- Added instrument selector and manual Analyze Market action in Chart AI.
-- Added EMA20/EMA50, RSI14, simple swing levels, timeframe bias and weighted consensus.
-- Stores generated output in existing `ai_analysis` D1 table for chart rendering.
-- See `AI-HYBRID-IMPLEMENTATION.md` for data requirements and deployment notes.

@@ -1,100 +1,247 @@
-// candles-endpoint.js — candle dari EA ke Worker (D1) untuk "Chart AI" di website
+// candles-endpoint.js
+// Riwayat candle untuk MATARY AI Analyst (Cloudflare Workers + D1).
 //
-//   POST /api/candles   header X-API-Key (= ZONES_API_KEY, fallback API_KEY), body:
-//        { "symbol":"XAUUSD", "tf":"M15", "bars":[{"t":1765432800,"o":..,"h":..,"l":..,"c":..}, ...] }
-//        t = detik UTC waktu buka bar. Maks 500 bar per request. Bar yang sama (t sama) ditimpa.
-//   GET  /api/candles?symbol=XAUUSD&tf=M15&limit=300   publik
-//   GET  /api/candles?symbol=XAUUSD&tfs=1              daftar TF yang punya data
+// Pasang di Worker:
+//   1) import { handleCandles } from './candles-endpoint.js';
+//   2) di fetch router, sebelum 404:
+//        if (url.pathname === '/api/candles') return handleCandles(request, env);
+//
+// Kontrak:
+//   GET  /api/candles?symbol=XAUUSD&tf=M30&limit=240   (publik, tanpa key)
+//        -> { ok, symbol, tf, count, updated_at, age_sec, stale,
+//             candles: [{t(epoch ms), o, h, l, c}] urut naik }
+//        Data kosong tetap HTTP 200 dengan count 0 + candles [] agar
+//        frontend AI Analyst fallback ke data demo berlabel (bukan error).
+//   POST /api/candles                                  (EA MT5, wajib key)
+//        header: X-API-Key: <secret>
+//        body:   { symbol, tf, candles: [{t, o, h, l, c}, ...] }
+//        -> { ok, stored, symbol, tf, latest_t }
+//
+// Secret yang diterima (urutan prioritas):
+//   env.CANDLES_API_KEY || env.ZONES_API_KEY || env.API_SECRET || env.API_KEY
+// Kalau tidak ada satu pun yang terkonfigurasi, POST ditolak 500 (tidak pernah
+// terbuka tanpa key). Samakan nilai key dengan input InpApiKey di EA feeder.
+//
+// Binding D1: env.DB (sama seperti zones-endpoint.js).
+// Tabel dibuat otomatis saat pertama kali dipanggil; migrasi eksplisit juga
+// tersedia di worker/migration-candles.sql.
+
+const DB_BINDING = 'DB';
+
+// Modul AI Analyst memakai M1/M5/M15/M30/H1. Stale = 2x TF (M1 basi > 2 menit).
+// Retensi 14 hari: M1 maks ~20 ribu baris per simbol, masih ringan untuk D1.
+export const TF_MS = {
+  M1: 1 * 60 * 1000,
+  M5: 5 * 60 * 1000,
+  M15: 15 * 60 * 1000,
+  M30: 30 * 60 * 1000,
+  H1: 60 * 60 * 1000,
+};
+
+const MAX_BATCH = 500;
+const MAX_BODY_BYTES = 256 * 1024;
+const RETENTION_MS = 14 * 24 * 60 * 60 * 1000; // simpan 14 hari per symbol/tf
+const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;   // candle lebih tua dari ini ditolak
 
 const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-API-Key",
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-API-Key',
 };
-const json = (o, status = 200, extra = {}) =>
-  new Response(JSON.stringify(o), { status, headers: { "Content-Type": "application/json", ...CORS, ...extra } });
 
-const TF_SEC = { M1: 60, M5: 300, M15: 900, M30: 1800, H1: 3600, H4: 14400, D1: 86400, W1: 604800, MN1: 2592000 };
-const KEEP_BARS = 1500;
-const MAX_BARS_PER_POST = 500;
-
-let _tableOk = false;
-async function ensureTable(env) {
-  if (_tableOk) return;
-  await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS candles (symbol TEXT NOT NULL, tf TEXT NOT NULL, t INTEGER NOT NULL, " +
-      "o REAL NOT NULL, h REAL NOT NULL, l REAL NOT NULL, c REAL NOT NULL, PRIMARY KEY (symbol, tf, t))"
-  ).run();
-  _tableOk = true;
+function json(body, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...CORS, ...extraHeaders },
+  });
 }
 
-const validSymbol = (s) => /^[A-Z0-9._-]{3,12}$/.test(s);
+// Normalisasi simbol broker -> simbol dasar:
+//   XAUUSDm / XAUUSDc (suffix akun Exness) -> XAUUSD
+//   XAUUSD.pro / XAUUSD.raw                -> XAUUSD
+// Aturan yang sama dipakai GET dan POST agar EA dan web selalu bertemu
+// di baris yang sama, apa pun suffix simbol di chart MT5.
+export function normalizeSymbol(raw) {
+  let s = String(raw || '').trim().toUpperCase();
+  if (s.includes('.')) s = s.split('.')[0];
+  const m = s.match(/^([A-Z0-9]{6})[MC]$/);
+  if (m) s = m[1];
+  return s;
+}
+
+const validSymbol = (s) => /^[A-Z0-9]{3,12}$/.test(s);
+
+// Perbandingan key constant-time (tidak bocor lewat timing).
+function safeEqual(a, b) {
+  const x = String(a || '');
+  const y = String(b || '');
+  const len = Math.max(x.length, y.length);
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (x.charCodeAt(i) || 0) ^ (y.charCodeAt(i) || 0);
+  }
+  return diff === 0 && x.length > 0;
+}
+
+async function ensureTable(db) {
+  await db.batch([
+    db.prepare(
+      'CREATE TABLE IF NOT EXISTS candles (' +
+        'symbol TEXT NOT NULL, tf TEXT NOT NULL, t INTEGER NOT NULL, ' +
+        'o REAL NOT NULL, h REAL NOT NULL, l REAL NOT NULL, c REAL NOT NULL, ' +
+        'updated_at INTEGER NOT NULL, PRIMARY KEY (symbol, tf, t))'
+    ),
+    db.prepare(
+      'CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_t ON candles (symbol, tf, t DESC)'
+    ),
+  ]);
+}
+
+// Validasi satu candle. Mengembalikan {t,o,h,l,c} ternormalisasi atau
+// {error} — batch ditolak utuh bila ada satu saja yang tidak valid,
+// tidak ada candle yang dibuang diam-diam.
+function cleanCandle(raw, tfMs, now) {
+  if (!raw || typeof raw !== 'object') return { error: 'bukan objek' };
+  let t = Number(raw.t);
+  const o = Number(raw.o), h = Number(raw.h), l = Number(raw.l), c = Number(raw.c);
+  if (![t, o, h, l, c].every(Number.isFinite)) return { error: 'angka tidak valid' };
+  if (t > 0 && t < 1e12) t = t * 1000; // epoch detik -> milidetik
+  t = Math.round(t);
+  if (t <= 0) return { error: 't tidak valid' };
+  if (t > now + tfMs) return { error: 't di masa depan' };
+  if (t < now - MAX_AGE_MS) return { error: 't lebih tua dari 30 hari' };
+  if (o <= 0 || h <= 0 || l <= 0 || c <= 0) return { error: 'harga harus > 0' };
+  const eps = 1e-9;
+  if (h < l - eps) return { error: 'h < l' };
+  if (h < Math.max(o, c) - eps) return { error: 'h di bawah open/close' };
+  if (l > Math.min(o, c) + eps) return { error: 'l di atas open/close' };
+  return { t, o, h, l, c };
+}
 
 export async function handleCandles(request, env) {
-  const url = new URL(request.url);
-  if (url.pathname !== "/api/candles") return null;
-  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-  if (!env.DB) return json({ ok: false, error: "D1 binding not found" }, 500);
-
-  if (request.method === "GET") {
-    const symbol = String(url.searchParams.get("symbol") || "XAUUSD").toUpperCase();
-    if (!validSymbol(symbol)) return json({ ok: false, error: "invalid symbol" }, 400);
-    await ensureTable(env);
-
-    if (url.searchParams.get("tfs")) {
-      const res = await env.DB.prepare("SELECT tf, MAX(t) AS last_t FROM candles WHERE symbol = ?1 GROUP BY tf").bind(symbol).all();
-      const order = Object.keys(TF_SEC);
-      const tfs = (res.results || []).sort((a, b) => order.indexOf(a.tf) - order.indexOf(b.tf));
-      return json({ ok: true, symbol, tfs }, 200, { "Cache-Control": "public, max-age=10" });
-    }
-
-    const tf = String(url.searchParams.get("tf") || "M15").toUpperCase();
-    if (!TF_SEC[tf]) return json({ ok: false, error: "invalid tf" }, 400);
-    const limit = Math.min(1000, Math.max(10, parseInt(url.searchParams.get("limit") || "300", 10) || 300));
-    const res = await env.DB.prepare(
-      "SELECT t, o, h, l, c FROM candles WHERE symbol = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3"
-    ).bind(symbol, tf, limit).all();
-    const bars = (res.results || []).reverse().map((r) => ({ time: r.t, open: r.o, high: r.h, low: r.l, close: r.c }));
-    return json({ ok: true, symbol, tf, bars, server_time: Math.floor(Date.now() / 1000) }, 200, { "Cache-Control": "public, max-age=2" });
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
+  if (request.method !== 'GET' && request.method !== 'POST') {
+    return json({ ok: false, error: 'method not allowed' }, 405);
   }
 
-  if (request.method === "POST") {
-    const key = request.headers.get("X-API-Key");
-    const expected = env.ZONES_API_KEY || env.API_KEY;
-    if (!expected || key !== expected) return json({ ok: false, error: "unauthorized" }, 401);
-    let body;
-    try { body = await request.json(); } catch { return json({ ok: false, error: "invalid json" }, 400); }
+  const db = env[DB_BINDING];
+  if (!db) return json({ ok: false, error: 'D1 binding not found' }, 500);
+  await ensureTable(db);
+  const now = Date.now();
 
-    const symbol = String((body && body.symbol) || "").toUpperCase();
-    const tf = String((body && body.tf) || "").toUpperCase();
-    if (!validSymbol(symbol)) return json({ ok: false, error: "invalid symbol" }, 400);
-    if (!TF_SEC[tf]) return json({ ok: false, error: "invalid tf" }, 400);
-    const raw = Array.isArray(body.bars) ? body.bars.slice(0, MAX_BARS_PER_POST) : [];
-    const bars = [];
-    for (const b of raw) {
-      const t = Math.floor(Number(b && b.t));
-      const o = Number(b && b.o), h = Number(b && b.h), l = Number(b && b.l), c = Number(b && b.c);
-      if (![t, o, h, l, c].every(Number.isFinite) || t <= 0 || o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
-      bars.push({ t, o, h: Math.max(h, o, c), l: Math.min(l, o, c), c });
+  // ---- GET: publik, dibaca web AI Analyst ----
+  if (request.method === 'GET') {
+    const url = new URL(request.url);
+    const symbol = normalizeSymbol(url.searchParams.get('symbol') || 'XAUUSD');
+    if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+    const tf = String(url.searchParams.get('tf') || 'M30').toUpperCase();
+    if (!TF_MS[tf]) {
+      return json({ ok: false, error: 'tf tidak didukung (pakai M1/M5/M15/M30/H1)' }, 400);
     }
-    if (!bars.length) return json({ ok: false, error: "no valid bars" }, 400);
+    let limit = parseInt(url.searchParams.get('limit') || '240', 10);
+    if (!Number.isFinite(limit)) limit = 240;
+    limit = Math.min(500, Math.max(60, limit));
 
-    await ensureTable(env);
-    const sql =
-      "INSERT INTO candles (symbol, tf, t, o, h, l, c) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
-      "ON CONFLICT(symbol, tf, t) DO UPDATE SET o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c";
-    const stmts = bars.map((b) => env.DB.prepare(sql).bind(symbol, tf, b.t, b.o, b.h, b.l, b.c));
-    if (typeof env.DB.batch === "function") await env.DB.batch(stmts);
-    else for (const s of stmts) await s.run();
-
-    // rapikan data lama hanya saat kirim banyak bar (backfill / bar baru), bukan tiap update live
-    if (bars.length > 1) {
-      const maxT = Math.max(...bars.map((b) => b.t));
-      await env.DB.prepare("DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3")
-        .bind(symbol, tf, maxT - KEEP_BARS * TF_SEC[tf]).run();
-    }
-    return json({ ok: true, symbol, tf, saved: bars.length });
+    const { results } = await db
+      .prepare(
+        'SELECT t, o, h, l, c, updated_at FROM candles ' +
+          'WHERE symbol = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3'
+      )
+      .bind(symbol, tf, limit)
+      .all();
+    const rows = (results || []).slice().reverse(); // urut naik untuk chart
+    const candles = rows.map((r) => ({ t: r.t, o: r.o, h: r.h, l: r.l, c: r.c }));
+    const latestT = candles.length ? candles[candles.length - 1].t : null;
+    const updatedAt = rows.length ? Math.max(...rows.map((r) => r.updated_at || 0)) : null;
+    // Basi = candle terakhir lebih tua dari 2x durasi timeframe.
+    // (Akhir pekan / market tutup juga terbaca basi — itu jujur, frontend
+    // menampilkannya sebagai label peringatan, bukan harga segar.)
+    const stale = !candles.length || now - latestT > 2 * TF_MS[tf];
+    return json(
+      {
+        ok: true,
+        symbol,
+        tf,
+        count: candles.length,
+        updated_at: updatedAt,
+        age_sec: updatedAt ? Math.max(0, Math.round((now - updatedAt) / 1000)) : null,
+        stale,
+        candles,
+      },
+      200,
+      { 'Cache-Control': 'public, max-age=15' }
+    );
   }
 
-  return json({ ok: false, error: "method not allowed" }, 405);
+  // ---- POST: EA MT5 menulis candle, wajib key ----
+  const expected =
+    env.CANDLES_API_KEY || env.ZONES_API_KEY || env.API_SECRET || env.API_KEY;
+  if (!expected) return json({ ok: false, error: 'API key not configured' }, 500);
+  if (!safeEqual(request.headers.get('X-API-Key'), expected)) {
+    return json({ ok: false, error: 'unauthorized' }, 401);
+  }
+
+  const declared = Number(request.headers.get('Content-Length') || 0);
+  if (declared > MAX_BODY_BYTES) return json({ ok: false, error: 'payload too large' }, 413);
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) return json({ ok: false, error: 'payload too large' }, 413);
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return json({ ok: false, error: 'invalid json' }, 400);
+  }
+
+  const symbol = normalizeSymbol(body && body.symbol);
+  if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+  const tf = String((body && body.tf) || '').toUpperCase();
+  if (!TF_MS[tf]) {
+    return json({ ok: false, error: 'tf tidak didukung (pakai M1/M5/M15/M30/H1)' }, 400);
+  }
+  if (!Array.isArray(body.candles) || body.candles.length === 0) {
+    return json({ ok: false, error: 'candles harus array tidak kosong' }, 400);
+  }
+  if (body.candles.length > MAX_BATCH) {
+    return json({ ok: false, error: `maksimal ${MAX_BATCH} candle per batch` }, 400);
+  }
+
+  // Validasi semua dulu; satu invalid = seluruh batch ditolak (dengan indeks).
+  // Duplikat t dalam satu batch: yang terakhir menang.
+  const byT = new Map();
+  for (let i = 0; i < body.candles.length; i++) {
+    const cleaned = cleanCandle(body.candles[i], TF_MS[tf], now);
+    if (cleaned.error) {
+      return json({ ok: false, error: `candle[${i}] tidak valid: ${cleaned.error}` }, 400);
+    }
+    byT.set(cleaned.t, cleaned);
+  }
+  const candles = [...byT.values()].sort((a, b) => a.t - b.t);
+
+  const upsert =
+    'INSERT INTO candles (symbol, tf, t, o, h, l, c, updated_at) ' +
+    'VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ' +
+    'ON CONFLICT (symbol, tf, t) DO UPDATE SET ' +
+    'o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c, ' +
+    'updated_at = excluded.updated_at';
+  const stmts = candles.map((cd) =>
+    db.prepare(upsert).bind(symbol, tf, cd.t, cd.o, cd.h, cd.l, cd.c, now)
+  );
+  // Prune baris > 14 hari untuk symbol/tf ini, sekalian dalam batch terakhir.
+  stmts.push(
+    db
+      .prepare('DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3')
+      .bind(symbol, tf, now - RETENTION_MS)
+  );
+  // D1 batch per 100 statement agar batch besar (500) tetap aman.
+  for (let i = 0; i < stmts.length; i += 100) {
+    await db.batch(stmts.slice(i, i + 100));
+  }
+
+  return json({
+    ok: true,
+    stored: candles.length,
+    symbol,
+    tf,
+    latest_t: candles[candles.length - 1].t,
+  });
 }

@@ -1,0 +1,81 @@
+/* MATARY AI Analyst — gaya dark navy mengikuti zonaa1.matary.id.
+   Semua selector berawalan .maa agar tidak bentrok dengan CSS halaman. */
+.maa{
+  --maa-bg:#050914; --maa-card:#0a1930; --maa-card2:#0f2038;
+  --maa-line:rgba(90,135,158,.28); --maa-text:#e9faff; --maa-muted:#7f98a9;
+  --maa-cyan:#39e8ff; --maa-green:#2ebd85; --maa-red:#e5484d; --maa-purple:#b18cff;
+  background:linear-gradient(160deg,var(--maa-card2),var(--maa-bg) 70%);
+  border:1px solid var(--maa-line); border-radius:16px;
+  color:var(--maa-text); padding:14px; margin:20px 0;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  box-sizing:border-box; max-width:100%;
+}
+.maa *{box-sizing:border-box}
+.maa-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.maa-title strong{display:block;font-size:15px;letter-spacing:.6px;color:var(--maa-cyan)}
+.maa-title span{display:block;font-size:11px;color:var(--maa-muted);margin-top:2px}
+.maa-badge{font:700 11px ui-monospace,monospace;color:var(--maa-text);
+  border:1px solid var(--maa-line);border-radius:999px;padding:5px 10px;background:rgba(255,255,255,.04)}
+.maa-source{margin-top:10px;font-size:11px;line-height:1.5;color:#9db8c6;
+  border:1px solid var(--maa-line);border-radius:10px;padding:8px 10px;background:rgba(255,255,255,.03)}
+.maa-source.is-demo,.maa-source.is-stale{color:#ffd98a;border-color:rgba(245,196,81,.45);background:rgba(245,196,81,.07);font-weight:700}
+.maa-controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0 4px}
+.maa-group{display:flex;gap:6px;flex-wrap:wrap;max-width:100%}
+.maa-btn{appearance:none;border:1px solid var(--maa-line);background:rgba(255,255,255,.04);
+  color:var(--maa-muted);border-radius:10px;padding:9px 13px;min-height:40px;
+  font:700 12px system-ui,sans-serif;cursor:pointer}
+.maa-btn:hover{color:var(--maa-text)}
+.maa-btn:focus-visible{outline:2px solid var(--maa-cyan);outline-offset:2px}
+.maa-btn.is-active{color:#04222e;background:var(--maa-cyan);border-color:var(--maa-cyan)}
+.maa-toggle.is-active{color:var(--maa-cyan);background:rgba(57,232,255,.12);border-color:rgba(57,232,255,.5)}
+.maa-analyze{margin-left:auto;color:#04222e;background:linear-gradient(135deg,#39e8ff,#2ebd85);
+  border-color:transparent;padding:9px 18px}
+.maa-analyze:disabled{opacity:.55;cursor:wait}
+.maa-steps{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:5px}
+.maa-steps li{font-size:11px;color:#54687a;padding-left:22px;position:relative;line-height:1.45}
+.maa-steps li::before{content:"○";position:absolute;left:4px}
+.maa-steps li.is-running{color:var(--maa-cyan)}
+.maa-steps li.is-running::before{content:"◐"}
+.maa-steps li.is-done{color:#9db8c6}
+.maa-steps li.is-done::before{content:"✓";color:var(--maa-green)}
+.maa-chart-wrap{margin-top:12px;border:1px solid var(--maa-line);border-radius:12px;
+  overflow:hidden;background:var(--maa-bg)}
+.maa-canvas{display:block;width:100%;touch-action:pan-y}
+.maa-readout{font:11px ui-monospace,monospace;color:#9db8c6;padding:8px 10px;
+  border-top:1px solid rgba(90,135,158,.16);min-height:32px;line-height:1.5}
+.maa-panel{display:grid;gap:10px;margin-top:12px}
+.maa-card{border:1px solid var(--maa-line);border-radius:12px;padding:12px;
+  background:rgba(255,255,255,.03);font-size:13px;line-height:1.55}
+.maa-card p{margin:6px 0 0;color:#c4d8e4}
+.maa-trade.is-buy{border-color:rgba(46,189,133,.5)}
+.maa-trade.is-sell{border-color:rgba(229,72,77,.5)}
+.maa-trade-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.maa-bias{font:800 12px system-ui,sans-serif;letter-spacing:.8px;border-radius:8px;padding:5px 12px}
+.is-buy .maa-bias{background:rgba(46,189,133,.18);color:#8ff0c6}
+.is-sell .maa-bias{background:rgba(229,72,77,.18);color:#ff9aa5}
+.maa-score{margin-left:auto;font-size:11px;color:var(--maa-muted)}
+.maa-levels{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+.maa-levels>div{background:rgba(255,255,255,.035);border-radius:10px;padding:9px}
+.maa-levels span{display:block;font-size:10px;color:var(--maa-muted);letter-spacing:.4px}
+.maa-levels b{display:block;margin-top:3px;font:800 15px ui-monospace,monospace}
+.maa-levels .is-green{color:#8ff0c6}.maa-levels .is-red{color:#ff9aa5}
+.maa-invalid{color:#ffd98a!important}
+.maa-reasons,.maa-candidates{margin:8px 0 0;padding-left:18px;color:#c4d8e4}
+.maa-reasons li,.maa-candidates li{margin:4px 0}
+.maa-candidates{list-style:none;padding-left:0}
+.maa-candidates li{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  border-top:1px solid rgba(90,135,158,.14);padding:6px 0}
+.maa-candidates li span:last-child{color:var(--maa-muted);font-size:12px}
+.maa-wait{border-color:rgba(245,196,81,.4)}
+.maa-disclaimer{font-size:11px;line-height:1.6;color:#64798b;margin:12px 2px 0}
+@media(max-width:620px){
+  .maa{padding:11px;border-radius:13px}
+  .maa-levels{grid-template-columns:repeat(2,1fr)}
+  .maa-analyze{margin-left:0;flex:1}
+  /* 5 tombol TF (M1..H1) + 6 toggle layer harus muat/wrap rapi di 390px */
+  .maa-btn{padding:9px 10px}
+  .maa-controls{gap:6px}
+}
+@media(prefers-reduced-motion:reduce){
+  .maa *{transition:none!important;animation:none!important}
+}

@@ -12,11 +12,7 @@ function json(data, status = 200) {
 }
 
 async function ensureTable(env) {
-<<<<<<< HEAD
   if (!env.DB) throw new Error("D1 binding DB missing");
-=======
-  if (!env.DB) return false;
->>>>>>> 490812c (update index)
   await env.DB.prepare(`
     CREATE TABLE IF NOT EXISTS site_visit_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -27,10 +23,6 @@ async function ensureTable(env) {
   `).run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_site_visit_ts ON site_visit_log(ts)").run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_site_visit_hash ON site_visit_log(visitor_hash)").run();
-<<<<<<< HEAD
-=======
-  return true;
->>>>>>> 490812c (update index)
 }
 
 async function hashVisitor(visitorId) {
