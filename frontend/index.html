@@ -1667,28 +1667,6 @@ img,iframe,video,canvas,svg{max-width:100%}
 .a1-cal-summary b{color:#eaffff}
 .a1-cal-summary .ai{color:#22d3ee}
 .a1-cal-summary small{display:block;margin-top:3px;font-size:9px;font-weight:600;color:#65738a}
-.day .a1-ai-day{display:block;margin-top:3px;font-size:7.5px;font-weight:800;line-height:1.5;color:#22d3ee;letter-spacing:.2px}
-.a1-aiperf{margin-top:18px;border-top:1px dashed var(--line);padding-top:16px}
-.a1-aiperf-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.a1-aiperf-head h4{margin:0;font-size:14px;font-weight:900;letter-spacing:.2px}
-.a1-aiperf-stats{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:12px 0}
-.a1-aiperf table{width:100%;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums}
-.a1-aiperf th{font-size:8px;letter-spacing:1.1px;color:#718096;text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}
-.a1-aiperf th:first-child{text-align:left}
-.a1-aiperf td{padding:6px 8px;text-align:right;border-bottom:1px solid rgba(255,255,255,.04)}
-.a1-aiperf td:first-child{text-align:left;font-weight:800}
-.a1-aiperf-recent{margin-top:12px;display:grid;gap:6px}
-.a1-aiperf-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:rgba(255,255,255,.015);font-size:11px;font-variant-numeric:tabular-nums}
-.a1-aiperf-row .when{color:#8da0b4;font-size:10px}
-.a1-aiperf-row .r{margin-left:auto;font-weight:900}
-.a1-ai-badge{padding:2px 7px;border-radius:6px;font-size:8px;font-weight:900;letter-spacing:.7px;border:1px solid var(--line)}
-.a1-ai-badge.tp{color:#4ade80;border-color:rgba(74,222,128,.4);background:rgba(74,222,128,.08)}
-.a1-ai-badge.sl{color:#fb7185;border-color:rgba(251,113,133,.4);background:rgba(251,113,133,.08)}
-.a1-ai-badge.timeout{color:var(--gold);border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.07)}
-.a1-ai-badge.open{color:#22d3ee;border-color:rgba(34,211,238,.4);background:rgba(34,211,238,.07)}
-.a1-aiperf-empty{padding:22px 16px;text-align:center;color:#65738a;font-size:12px;border:1px dashed var(--line);border-radius:12px;margin-top:12px}
-.a1-aiperf-note{margin-top:10px;font-size:10px;line-height:1.6;color:#65738a}
-@media(max-width:620px){.a1-aiperf-stats{grid-template-columns:repeat(3,1fr)}.a1-aiperf table{font-size:10px}.a1-aiperf th,.a1-aiperf td{padding:5px 4px}}
 @media(max-width:620px){.a1-eq-stats{grid-template-columns:repeat(2,1fr)}.a1-eq-card{padding:14px}.a1-eq-chart svg{height:160px}.day .pnl{font-size:8px!important}.day .dmeta{font-size:6px!important}.day .dstep{font-size:5px!important;padding:0 3px}}
 </style>
 
@@ -2012,24 +1990,6 @@ img,iframe,video,canvas,svg{max-width:100%}
     <div class="today-line" id="todayLine">TODAY • memuat tanggal</div>
     <div class="a1-cal-summary" id="a1CalSummary"></div>
     <div class="calendar-grid" id="tradeCalendar"></div>
-    <div class="a1-aiperf" id="a1AiPerf">
-      <div class="a1-aiperf-head">
-        <h4>Performa Analis AI (Paper)</h4>
-        <span class="section-tag">PAPER • EDUKASI</span>
-      </div>
-      <div class="a1-aiperf-stats">
-        <div class="a1-eq-stat"><span>TOTAL TRADE</span><b id="a1AiTotal">—</b></div>
-        <div class="a1-eq-stat"><span>WIN RATE</span><b id="a1AiWr">—</b></div>
-        <div class="a1-eq-stat"><span>EKSPEKTANSI</span><b id="a1AiExp">—</b></div>
-        <div class="a1-eq-stat"><span>PROFIT FACTOR</span><b id="a1AiPf">—</b></div>
-        <div class="a1-eq-stat"><span>TOTAL R</span><b id="a1AiTotalR">—</b></div>
-        <div class="a1-eq-stat"><span>TERBUKA</span><b id="a1AiOpen">—</b></div>
-      </div>
-      <div id="a1AiByTf"></div>
-      <div class="a1-aiperf-recent" id="a1AiRecent"></div>
-      <div class="a1-aiperf-empty" id="a1AiEmpty">Memuat performa paper Analis AI…</div>
-      <p class="a1-aiperf-note">Paper trading edukasi dari sinyal zona BR1/BR2 Analis AI (pola teknikal hanya info, bukan sumber sinyal; entry timeframe M1 dimatikan — M1 hanya pantau, paper M1 lama dibiarkan selesai; paper lama berlabel nama pola adalah sisa mesin sebelumnya), dilacak otomatis dari candle (TP/SL/timeout 96 bar, sudah termasuk biaya spread). Bukan trade asli, bukan sinyal. Backtest mesin pola lama 2025–2026 ekspektansinya negatif di semua timeframe; paper zona adalah uji forward live terpisah, belum bukti edge. Di kalender atas hasilnya tampil sebagai sub-baris bertanda AI dalam satuan R, terpisah dari P/L asli.</p>
-    </div>
    </section>
 
    <section class="card a1-eq-card reveal" id="a1EquityCard">
@@ -2866,15 +2826,13 @@ async function loadTradeCalendar(){
   </div>`;
  }
 
- /* Kalender + AI paper: P/L asli tetap dihitung apa adanya; hasil AI
-    paper tampil sebagai sub-baris bertanda AI dalam satuan R saja
-    (keputusan user 15 Des 2026: tanpa angka dolar, tidak disamarkan). */
+ /* Kalender Trade Performance: hanya P/L asli. Sinyal AI tidak lagi
+    ditampilkan/digabung di sini (keputusan user 16 Des 2026). */
  const realByDay={};let realTotal=0;
  stats.forEach(it=>{if(it&&Number(it.with_profit)>0){realByDay[it.day]=Number(it.pnl)||0;realTotal+=Number(it.pnl)||0}});
  const calSummary=document.getElementById("a1CalSummary");
  const moneyCal=v=>(v>0.004?"+":v<-0.004?"-":"")+"$"+Math.abs(v).toFixed(2);
  if(calSummary)calSummary.innerHTML=`P/L Asli <b>${moneyCal(realTotal)}</b>`;
- loadAiCalendarOverlay(year,month+1,realByDay,realTotal,moneyCal);
 
  const prev=document.getElementById("calendarPrev");
  const next=document.getElementById("calendarNext");
@@ -2966,92 +2924,6 @@ async function loadEquityCurve(year,month){
  if(next)next.addEventListener("click",()=>moveCalendarMonth(1));
 })();
 
-/* Performa Analis AI (Paper): statistik paper trade dari
-   GET /api/ai-performance. Terpisah total dari kalender P/L EA asli;
-   angka di sini hasil pelacakan candle (TP/SL/timeout 96 bar,
-   sudah termasuk biaya spread), bukan trade sungguhan/bukan sinyal. */
-/* Overlay AI paper ke kalender Trade Performance (bulan yang tampil).
-   Baris P/L asli TIDAK diubah; hasil AI tampil sebagai sub-baris kecil
-   bertanda AI dalam satuan R saja — user melarang angka dolar untuk
-   hasil AI (15 Des 2026), dan tidak ada total gabungan karena satuannya
-   beda. Endpoint AI gagal = diam saja, kalender asli utuh. */
-let aiCalSeq=0;
-async function loadAiCalendarOverlay(year,month,realByDay,realTotal,moneyCal){
- const seq=++aiCalSeq;
- let cal=null;
- try{
-  const r=await fetch(`${API_BASE}/api/ai-performance?symbol=XAUUSD&year=${year}&month=${month}`,{cache:"no-store"});
-  if(!r.ok)throw new Error("HTTP "+r.status);
-  const data=await r.json();
-  cal=data&&data.calendar;
- }catch(e){console.warn("AI calendar overlay load error",e);return}
- if(seq!==aiCalSeq||!cal)return; // bulan sudah diganti user
- if(calendarViewDate.getFullYear()!==year||calendarViewDate.getMonth()+1!==month)return;
- const fmtR=v=>(v>0.004?"+":v<-0.004?"-":"")+Math.abs(v).toFixed(2)+"R";
- const daily=Array.isArray(cal.daily)?cal.daily:[];
- daily.forEach(d=>{
-  const cell=document.querySelector(`#tradeCalendar .day[data-date="${d.day}"]`);
-  if(!cell||cell.querySelector(".a1-ai-day"))return;
-  const sub=document.createElement("span");
-  sub.className="a1-ai-day";
-  sub.textContent=`AI ${fmtR(Number(d.total_r)||0)} (${d.trades})`;
-  const host=cell.querySelector(".dayresult")||cell;
-  host.appendChild(sub);
- });
- const summary=document.getElementById("a1CalSummary");
- if(summary){
-  summary.innerHTML=`P/L Asli <b>${moneyCal(realTotal)}</b> • <span class="ai">AI Paper <b>${fmtR(Number(cal.total_r)||0)}</b> (${cal.trades||0} trade)</span><small>AI Paper = hasil paper trade Analis AI dalam satuan R, bukan uang asli dan tidak digabung ke P/L asli.</small>`;
- }
-}
-async function loadAiPerformance(){
- const box=document.getElementById("a1AiPerf"); if(!box)return;
- const $=id=>document.getElementById(id);
- const esc=v=>String(v==null?"":v).replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
- const fmtR=v=>v==null||!isFinite(v)?"—":(v>0?"+":"")+Number(v).toFixed(2)+"R";
- const colR=v=>v==null?"":v>0?"var(--green)":v<0?"var(--red)":"";
- const setStat=(id,txt,color)=>{const el=$(id);if(!el)return;el.textContent=txt;el.style.color=color||""};
- let data=null;
- try{
-  const r=await fetch(`${API_BASE}/api/ai-performance?symbol=XAUUSD`,{cache:"no-store"});
-  if(!r.ok)throw new Error("HTTP "+r.status);
-  data=await r.json();
- }catch(e){console.warn("AI performance load error",e)}
- const empty=$("a1AiEmpty"),byTfBox=$("a1AiByTf"),recentBox=$("a1AiRecent");
- if(!data||!data.ok){
-  ["a1AiTotal","a1AiWr","a1AiExp","a1AiPf","a1AiTotalR","a1AiOpen"].forEach(id=>setStat(id,"—"));
-  if(byTfBox)byTfBox.innerHTML="";
-  if(recentBox)recentBox.innerHTML="";
-  if(empty){empty.style.display="";empty.textContent="Performa Analis AI belum bisa dimuat — endpoint paper belum ter-deploy atau server tidak terjangkau."}
-  return;
- }
- const o=data.overall||{};
- setStat("a1AiTotal",String(o.total||0));
- setStat("a1AiWr",o.win_rate==null?"—":Math.round(o.win_rate*100)+"% ("+(o.wins||0)+"/"+(o.closed||0)+")");
- setStat("a1AiExp",fmtR(o.expectancy_r),colR(o.expectancy_r));
- setStat("a1AiPf",o.profit_factor==null?"—":Number(o.profit_factor).toFixed(2));
- setStat("a1AiTotalR",fmtR(o.total_r),colR(o.total_r));
- setStat("a1AiOpen",String(o.open||0));
- const tfOrder=["M1","M5","M15","M30","H1"];
- const bt=(data.backtest_note&&data.backtest_note.expectancy_r)||{};
- const rows=tfOrder.filter(tf=>data.by_tf&&data.by_tf[tf]&&data.by_tf[tf].total>0).map(tf=>{
-  const st=data.by_tf[tf];
-  return `<tr><td>${tf}</td><td>${st.closed}</td><td>${st.open}</td><td>${st.win_rate==null?"—":Math.round(st.win_rate*100)+"%"}</td><td style="color:${colR(st.expectancy_r)}">${fmtR(st.expectancy_r)}</td><td>${st.profit_factor==null?"—":Number(st.profit_factor).toFixed(2)}</td><td style="color:${colR(st.total_r)}">${fmtR(st.total_r)}</td><td>${bt[tf]==null?"—":fmtR(bt[tf])}</td></tr>`;
- }).join("");
- if(byTfBox)byTfBox.innerHTML=rows?`<table><thead><tr><th>TF</th><th>CLOSE</th><th>OPEN</th><th>WIN RATE</th><th>EKSPEKTANSI</th><th>PF</th><th>TOTAL R</th><th>BACKTEST</th></tr></thead><tbody>${rows}</tbody></table>`:"";
- const recent=Array.isArray(data.recent)?data.recent:[];
- if(recentBox)recentBox.innerHTML=recent.map(t=>{
-  const when=t.entry_t?new Date(t.entry_t).toLocaleString("id-ID",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hour12:false,timeZone:"Asia/Jakarta"})+" WIB":"—";
-  const badge=t.status==="OPEN"?"open":String(t.result||"").toLowerCase();
-  const badgeTxt=t.status==="OPEN"?"OPEN":esc(t.result||"—");
-  return `<div class="a1-aiperf-row"><span class="when">${esc(when)}</span><b>${esc(t.tf)}</b><span>${esc(t.pattern)}</span><span class="a1-ai-badge ${badge}">${badgeTxt}</span><span>${esc(t.bias)} @ ${Number(t.entry).toFixed(2)}</span><span class="r" style="color:${colR(t.result_r)}">${t.status==="OPEN"?"R:R "+Number(t.rr).toFixed(2):fmtR(t.result_r)}</span></div>`;
- }).join("");
- if(empty){
-  if(!o.total){empty.style.display="";empty.textContent="Belum ada paper trade tercatat — sinyal zona BR1/BR2 akan tercatat otomatis saat analisa live aktif di dalam zona."}
-  else empty.style.display="none";
- }
-}
-loadAiPerformance();
-setInterval(()=>{if(!document.hidden)loadAiPerformance()},60000);
 async function loadDayHistory(date){
  selectedHistoryDate=date;
  setHistoryTitle(date);

@@ -77,7 +77,6 @@
   border-top:1px solid rgba(90,135,158,.14);padding:6px 0}
 .maa-candidates li span:last-child{color:var(--maa-muted);font-size:12px}
 .maa-wait{border-color:rgba(245,196,81,.4)}
-.maa-monitor{border-color:rgba(102,217,237,.45)}
 .maa-paper{border-color:rgba(177,140,255,.45)}
 .maa-paper-badge{margin-left:auto;font:800 11px system-ui,sans-serif;letter-spacing:.6px;
   border-radius:999px;padding:4px 10px;border:1px solid var(--maa-line)}
