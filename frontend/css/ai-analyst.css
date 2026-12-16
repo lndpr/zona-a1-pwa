@@ -77,6 +77,7 @@
   border-top:1px solid rgba(90,135,158,.14);padding:6px 0}
 .maa-candidates li span:last-child{color:var(--maa-muted);font-size:12px}
 .maa-wait{border-color:rgba(245,196,81,.4)}
+.maa-monitor{border-color:rgba(102,217,237,.45)}
 .maa-paper{border-color:rgba(177,140,255,.45)}
 .maa-paper-badge{margin-left:auto;font:800 11px system-ui,sans-serif;letter-spacing:.6px;
   border-radius:999px;padding:4px 10px;border:1px solid var(--maa-line)}
@@ -106,3 +107,29 @@
 .maa-tech li>span:first-child{font-size:11px;letter-spacing:.4px;color:var(--maa-muted);text-transform:uppercase}
 .maa-tech li b{font:700 13px ui-monospace,monospace;color:var(--maa-text);overflow-wrap:anywhere}
 .maa-tech li>span:last-child{font-size:12px;color:#c4d8e4;line-height:1.5}
+.maa-harmonic{border-color:rgba(255,122,217,.45)}
+.maa-harmonic .maa-score{color:#ffc2ec;font-weight:800}
+
+/* ===== Analisa Entri (narasi konfluensi) ===== */
+.maa-narr.is-buy{border-color:rgba(46,189,133,.5)}
+.maa-narr.is-sell{border-color:rgba(229,72,77,.5)}
+.maa-narr-head{font-weight:700;color:#e9faff !important}
+.maa-narr-sec{margin-top:10px;padding:8px 10px;border-radius:10px;
+  background:rgba(255,255,255,.035);border-left:3px solid var(--maa-line);
+  animation:maa-rise .5s ease both;animation-delay:var(--d,0ms)}
+.maa-narr-sec h4{margin:0 0 4px;font:800 11px system-ui,sans-serif;letter-spacing:.7px;
+  text-transform:uppercase;color:var(--maa-muted)}
+.maa-narr-sec ul{margin:0;padding-left:16px;color:#c4d8e4;font-size:12.5px;line-height:1.55}
+.maa-narr-sec li{margin:3px 0}
+.maa-narr-why{border-left-color:#2ebd85}
+.maa-narr-why h4{color:#8ff0c6}
+.maa-narr-doubt{border-left-color:#f5c451}
+.maa-narr-doubt h4{color:#f5c451}
+.maa-narr-invalid{border-left-color:#e5484d}
+.maa-narr-invalid h4{color:#ff9aa5}
+.maa-narr-plan,.maa-narr-need,.maa-narr-wait{border-left-color:#39e8ff}
+.maa-narr-plan h4,.maa-narr-need h4,.maa-narr-wait h4{color:#7eefff}
+.maa-narr-foot{font-size:11px;color:var(--maa-muted) !important}
+.maa-count{font-variant-numeric:tabular-nums}
+@keyframes maa-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.maa-narr-sec{animation:none}}

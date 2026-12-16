@@ -1,6 +1,8 @@
 // ai-performance-endpoint.js
-// Performa Analis AI (Paper) — pencatatan paper trade dari trade idea
-// MATARY AI Analyst, dilacak otomatis dari tabel candles.
+// Performa Analis AI (Paper) — pencatatan paper trade dari sinyal zona
+// BR1/BR2 MATARY AI Analyst, dilacak otomatis dari tabel candles.
+// (Paper lama berlabel nama pola adalah sisa mesin pola sebelumnya;
+// labelnya tetap diterima/ditampilkan agar riwayat tidak rusak.)
 //
 // Pasang di Worker:
 //   1) import { handleAiPerformance, evaluateAiPaperTrades }
@@ -11,6 +13,13 @@
 //          return handleAiPerformance(request, env);
 //   3) (opsional, disarankan) di scheduled() cron tiap menit:
 //        ctx.waitUntil(evaluateAiPaperTrades(env).catch(...));
+//
+// Entry timeframe M1 DIMATIKAN (keputusan user 15 Des 2026): record
+// paper baru dengan tf=M1 ditolak server. Paper M1 lama tetap dievaluasi
+// (TP/SL/timeout) dan tampil di GET seperti biasa.
+// Gerbang skor sinyal: paper zona BR1/BR2 baru wajib membawa score
+// sinyal aktual 71-100 (sinyal hanya muncul bila skor > 70); score
+// <=70 atau kosong ditolak server. Paper lama score null tetap tampil.
 //
 // Kontrak:
 //   POST /api/ai-performance/record   (publik, dipanggil frontend web)
@@ -59,9 +68,13 @@ const MIN_RISK = 0.5;           // anti-abuse: risk < $0,50 membuat biaya
                                 // stop asli mesin pola >= 1,05xATR, jauh
                                 // di atas ini untuk XAUUSD.
 
-// Nama pola persis seperti yang dihasilkan modul (PATTERN_NAMES di
-// ai-analyst.js, termasuk varian Wolfe). Di luar daftar ini ditolak.
+// Label sumber sinyal yang diterima: "ZONA BR1"/"ZONA BR2" (sinyal
+// sekarang, score null) + nama pola lama (PATTERN_NAMES di ai-analyst.js,
+// termasuk varian Wolfe) untuk kompatibilitas paper lama. Di luar daftar
+// ini ditolak.
 export const AI_PATTERN_NAMES = [
+  'ZONA BR1',
+  'ZONA BR2',
   'Falling Wedge',
   'Rising Wedge',
   'Ascending Triangle',
@@ -74,16 +87,17 @@ export const AI_PATTERN_NAMES = [
   'Wolfe Wave Bearish',
 ];
 
-// Baseline backtest walk-forward 15 Des 2026 (Dukascopy, biaya $0,35,
-// timeout 96 bar, SL dulu di bar yang sama). M1 hanya data 2026.
-// Sumber: backtest/LAPORAN-BACKTEST.md. Statis di sini supaya frontend
-// bisa menampilkan pembandingnya tanpa mengarang angka.
+// Baseline backtest walk-forward MESIN POLA LAMA 15 Des 2026 (Dukascopy,
+// biaya $0,35, timeout 96 bar, SL dulu di bar yang sama). M1 hanya data
+// 2026. Sumber: backtest/LAPORAN-BACKTEST.md. Ini pembanding historis
+// paper berlabel pola; paper zona BR1/BR2 belum punya backtest sebanding
+// dan tidak boleh diklaim positif dari angka ini.
 export const BACKTEST_NOTE = {
   label: 'Backtest 2025–2026 (M1: 2026 saja)',
   method: 'walk-forward Dukascopy, sudah termasuk biaya spread, timeout 96 bar, SL dulu bila TP+SL satu bar',
   expectancy_r: { M1: -0.130, M5: -0.057, M15: -0.066, M30: -0.135, H1: -0.062 },
   trades: { M1: 22072, M5: 8761, M15: 2892, M30: 1443, H1: 780 },
-  note: 'Ekspektansi backtest negatif di semua timeframe. Performa paper ini adalah uji forward live dengan aturan yang sama — bukan bukti edge dan bukan sinyal.',
+  note: 'Backtest mesin pola lama ekspektansinya negatif di semua timeframe. Paper zona BR1/BR2 adalah uji forward live terpisah — bukan bukti edge dan bukan sinyal.',
 };
 
 const CORS = {
@@ -305,6 +319,15 @@ async function handleRecord(request, env, db) {
   if (!TF_MS[tf]) {
     return json({ ok: false, error: 'tf tidak didukung (pakai M1/M5/M15/M30/H1)' }, 400);
   }
+  // Entry M1 dimatikan: M1 hanya timeframe pantau di frontend, dan
+  // server menolak pencatatan paper baru M1 sebagai pertahanan kedua.
+  // Evaluasi paper M1 lama + GET status tidak terpengaruh.
+  if (tf === 'M1') {
+    return json({
+      ok: false, recorded: false,
+      error: 'entry timeframe M1 dimatikan — paper baru M1 tidak dicatat (M1 hanya pantau)',
+    }, 400);
+  }
   const bias = String(body.bias || '').toUpperCase();
   if (bias !== 'BUY' && bias !== 'SELL') {
     return json({ ok: false, error: 'bias harus BUY atau SELL' }, 400);
@@ -313,9 +336,26 @@ async function handleRecord(request, env, db) {
   if (!AI_PATTERN_NAMES.includes(pattern)) {
     return json({ ok: false, error: 'pola tidak dikenal' }, 400);
   }
-  const score = Math.round(Number(body.score));
-  if (!Number.isFinite(score) || score < 0 || score > 100) {
-    return json({ ok: false, error: 'score harus 0-100' }, 400);
+  // Gerbang skor: label zona wajib score sinyal aktual 71-100 (sinyal
+  // hanya muncul bila skor > 70 di frontend; server menegakkan ulang).
+  // Score <=70/kosong/bukan bilangan bulat untuk zona ditolak. Label
+  // pola lama: score opsional 0-100 seperti sebelumnya.
+  const isZona = pattern === 'ZONA BR1' || pattern === 'ZONA BR2';
+  let score = null;
+  if (isZona) {
+    score = Number(body.score);
+    if (body.score == null || body.score === '' || !Number.isInteger(score) ||
+        score <= 70 || score > 100) {
+      return json({
+        ok: false, recorded: false,
+        error: 'score sinyal zona harus 71-100 (sinyal hanya bila skor di atas 70)',
+      }, 400);
+    }
+  } else if (body.score != null && body.score !== '') {
+    score = Math.round(Number(body.score));
+    if (!Number.isFinite(score) || score < 0 || score > 100) {
+      return json({ ok: false, error: 'score harus 0-100' }, 400);
+    }
   }
   const entry = Number(body.entry);
   const stop = Number(body.stop);

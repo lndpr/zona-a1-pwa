@@ -2028,7 +2028,7 @@ img,iframe,video,canvas,svg{max-width:100%}
       <div id="a1AiByTf"></div>
       <div class="a1-aiperf-recent" id="a1AiRecent"></div>
       <div class="a1-aiperf-empty" id="a1AiEmpty">Memuat performa paper Analis AI…</div>
-      <p class="a1-aiperf-note">Paper trading edukasi dari trade idea Analis AI, dilacak otomatis dari candle (TP/SL/timeout 96 bar, sudah termasuk biaya spread). Bukan trade asli, bukan sinyal. Backtest 2025–2026 ekspektansinya negatif di semua timeframe — bagian ini adalah uji forward live-nya. Di kalender atas hasilnya tampil sebagai sub-baris bertanda AI dalam satuan R, terpisah dari P/L asli.</p>
+      <p class="a1-aiperf-note">Paper trading edukasi dari sinyal zona BR1/BR2 Analis AI (pola teknikal hanya info, bukan sumber sinyal; entry timeframe M1 dimatikan — M1 hanya pantau, paper M1 lama dibiarkan selesai; paper lama berlabel nama pola adalah sisa mesin sebelumnya), dilacak otomatis dari candle (TP/SL/timeout 96 bar, sudah termasuk biaya spread). Bukan trade asli, bukan sinyal. Backtest mesin pola lama 2025–2026 ekspektansinya negatif di semua timeframe; paper zona adalah uji forward live terpisah, belum bukti edge. Di kalender atas hasilnya tampil sebagai sub-baris bertanda AI dalam satuan R, terpisah dari P/L asli.</p>
     </div>
    </section>
 
@@ -3046,7 +3046,7 @@ async function loadAiPerformance(){
   return `<div class="a1-aiperf-row"><span class="when">${esc(when)}</span><b>${esc(t.tf)}</b><span>${esc(t.pattern)}</span><span class="a1-ai-badge ${badge}">${badgeTxt}</span><span>${esc(t.bias)} @ ${Number(t.entry).toFixed(2)}</span><span class="r" style="color:${colR(t.result_r)}">${t.status==="OPEN"?"R:R "+Number(t.rr).toFixed(2):fmtR(t.result_r)}</span></div>`;
  }).join("");
  if(empty){
-  if(!o.total){empty.style.display="";empty.textContent="Belum ada paper trade tercatat — hasil Analis AI akan tercatat otomatis saat analisa live menghasilkan trade idea."}
+  if(!o.total){empty.style.display="";empty.textContent="Belum ada paper trade tercatat — sinyal zona BR1/BR2 akan tercatat otomatis saat analisa live aktif di dalam zona."}
   else empty.style.display="none";
  }
 }
