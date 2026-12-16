@@ -132,3 +132,16 @@
 .maa-count{font-variant-numeric:tabular-nums}
 @keyframes maa-rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){.maa-narr-sec{animation:none}}
+
+/* ===== Pemisahan ZONA vs ANALISA AI (16 Des 2026) ===== */
+.maa-zona-card{border-color:rgba(241,197,107,.55)}
+.maa-zona-card .maa-trade-head strong{color:#f1c56b;letter-spacing:.6px}
+.maa-analysis{border-color:rgba(177,140,255,.55)}
+.maa-analysis .maa-trade-head strong{color:#c4b5fd;letter-spacing:.6px}
+.maa-narr-ctx{border-left-color:#b18cff}
+.maa-narr-ctx h4{color:#c4b5fd}
+.maa-narr-struct{border-left-color:#42d9ed}
+.maa-narr-struct h4{color:#7eefff}
+.maa-narr-elliott{border-left-color:#c4b5fd}
+.maa-narr-elliott h4{color:#ddd6fe}
+.maa-zona-note{color:#7f98a9;font-size:12px;margin:2px 0 8px}
