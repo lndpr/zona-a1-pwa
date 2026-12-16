@@ -7,6 +7,12 @@
    M1 BOLEH entry (keputusan user 16 Des 2026, membatalkan aturan
    15 Des 2026): gerbangnya sama persis TF lain — klik Analisa AI,
    harga masuk BR1/BR2 searah bias struktur, dan skor sinyal > 70.
+   ZONA TERISOLASI PER TIMEFRAME (keputusan user 16 Des 2026): zona
+   BR1/BR2 milik satu TF hanya tampil di chart TF itu (zona M1 hanya
+   di M1, dst). Hasil zona/analisa ditandai TF asalnya; render zona,
+   panel, dan sinyal hanya bila TF zona == TF chart aktif. Ganti TF
+   langsung membersihkan zona/analisa TF lama sebelum data baru tiba,
+   dan respons fetch/auto-refresh TF yang ditinggalkan dibuang.
    Sinyal AI TIDAK dicatat ke Trade Performance (keputusan user 16 Des
    2026): tidak ada paper baru dan tidak ada panel paper terbuka.
    GERBANG SKOR: sinyal BUY/SELL + trade idea hanya muncul bila
@@ -627,14 +633,33 @@
     };
   }
 
+  /* Penjaga isolasi zona per timeframe: zona hanya sah untuk TF
+     asalnya. Tanpa TF yang diminta (pemanggil lama tanpa konteks TF)
+     zona diterima apa adanya; dengan TF, zona tanpa tanda TF atau
+     bertanda TF lain ditolak — tidak pernah ditampilkan/dipakai. */
+  function zonaMatchesTf(zona, tf) {
+    if (!zona) return false;
+    if (!tf) return true;
+    return zona.tf === tf;
+  }
+  function zonaForTf(zona, tf) {
+    return zonaMatchesTf(zona, tf) ? zona : null;
+  }
+
   function buildZonaSignal(price, zona, opts) {
     opts = opts || {};
     var out = {
-      state: 'WAIT', bias: null,
+      state: 'WAIT', bias: null, tf: opts.tf || (zona && zona.tf) || null,
       waitedDirection: null, trade: null, entryDisabled: false,
       activeZone: null, nearest: null, zones: [], reason: '', note: '',
       score: null, scoreBreakdown: [], scoreThreshold: SIGNAL_SCORE_THRESHOLD
     };
+    if (opts.tf && zona && !zonaMatchesTf(zona, opts.tf)) {
+      // Zona TF lain tidak boleh jadi sinyal di TF ini.
+      out.reason = 'Zona BR1/BR2 ' + opts.tf + ' belum tersedia ' +
+        '(zona timeframe lain tidak ditampilkan di chart ' + opts.tf + ').';
+      return out;
+    }
     if (!isNum(price) || !zona || !zona.ready || !zona.zones) {
       out.reason = 'Zona BR1/BR2 belum tersedia (engine zona belum termuat / data kurang).';
       return out;
@@ -653,7 +678,8 @@
         : inZone ? 0 : (price < bottom ? bottom - price : price - top);
       var status = zonaSideStatus(zona, key, direction);
       return {
-        key: key, name: key.toUpperCase(), bottom: bottom, top: top,
+        key: key, name: key.toUpperCase(), tf: out.tf,
+        bottom: bottom, top: top,
         buySide: !!z.buySide, valid: valid, inZone: inZone,
         distance: distance, status: status,
         statusLabel: zonaStatusLabel(status, inZone)
@@ -735,7 +761,8 @@
     out.state = 'ACTIVE';
     out.bias = direction;
     out.trade = {
-      source: 'ZONA', zone: active.name, pattern: 'ZONA ' + active.name,
+      source: 'ZONA', tf: out.tf,
+      zone: active.name, pattern: 'ZONA ' + active.name,
       name: 'ZONA ' + active.name, bias: direction,
       entry: entry, stop: stop, target: target,
       risk: m.risk, reward: m.reward, rr: m.rr, invalidation: stop,
@@ -763,7 +790,10 @@
       });
       var swingLen = swingOverride || ({ M1: 50, M5: 30 })[tf] || 20;
       var z = engine.compute(mapped, { swingLength: swingLen });
-      return z && z.ready ? z : null;
+      if (!z || !z.ready) return null;
+      // Tandai TF asal: zona ini hanya boleh tampil di chart TF ini.
+      z.tf = tf || null;
+      return z;
     } catch (e) {
       return null;
     }
@@ -1638,8 +1668,11 @@
     result.top = patterns[0] || null;
 
     // Sinyal hanya dari zona BR1/BR2 (pola di atas murni info).
-    result.zona = opts.zona !== undefined ? opts.zona
+    // Isolasi per TF: zona yang diteruskan pemanggil hanya dipakai
+    // bila tanda TF-nya sama dengan TF analisa; zona TF lain dibuang.
+    var rawZona = opts.zona !== undefined ? opts.zona
       : (opts.tf ? computeZona(candles, opts.tf, opts.zonaSwingLength) : null);
+    result.zona = opts.tf ? zonaForTf(rawZona, opts.tf) : rawZona;
     result.zonaSignal = buildZonaSignal(price, result.zona, {
       tf: opts.tf,
       scoreContext: {
@@ -1748,7 +1781,11 @@
       analysisRequested: false,
       // Nomor urut muatan candle: klik TF cepat / auto-refresh yang
       // responsnya datang terlambat tidak boleh menimpa TF terakhir.
-      loadSeq: 0
+      loadSeq: 0,
+      // TF asal candle yang sedang terpasang + status muatan TF aktif.
+      // Zona/analisa hanya dirender bila TF asalnya == state.tf.
+      candlesTf: null,
+      loading: true
     };
 
     root.innerHTML = '';
@@ -1838,21 +1875,32 @@
       var v = Math.max(f.long || 0, f.short || 0);
       return v === 1 ? 'FRESH' : v === 2 ? 'USED' : '—';
     }
+    /* Zona/analisa yang boleh tampil di chart aktif: hanya yang TF
+       asalnya sama dengan TF chart. Zona TF lain tidak digambar. */
+    function currentZona() { return zonaForTf(state.zona, state.tf); }
+    function currentAnalysis() {
+      var a = state.analysis;
+      return a && a.tf === state.tf ? a : null;
+    }
     function renderPlainPanel() {
-      var z = state.zona;
-      var price = state.candles.length ? state.candles[state.candles.length - 1].c : null;
+      var z = currentZona();
+      var price = state.candlesTf === state.tf && state.candles.length
+        ? state.candles[state.candles.length - 1].c : null;
       var html = '<div class="maa-card maa-plain"><strong>Zona BR1/BR2 • ' +
         esc(state.tf) + '</strong>';
-      if (z && z.zones) {
+      if (state.loading) {
+        html += '<p>Memuat candle ' + esc(state.tf) + '… zona timeframe ' +
+          'sebelumnya tidak ditampilkan di chart ini.</p>';
+      } else if (z && z.zones) {
         html += '<p>Bias struktur: <b>' + esc(z.biasLabel) + '</b>' +
           (price != null ? ' • harga terakhir <b>' + fmt(price) + '</b>' : '') + '</p>' +
           '<ul class="maa-candidates">' +
-          '<li><span>BR1 ' + fmt(z.zones.br1.bottom) + ' – ' + fmt(z.zones.br1.top) +
+          '<li><span>BR1 • ' + esc(state.tf) + ' ' + fmt(z.zones.br1.bottom) + ' – ' + fmt(z.zones.br1.top) +
           '</span><span>' + zonaStatusText(z, 'br1') + '</span></li>' +
-          '<li><span>BR2 ' + fmt(z.zones.br2.bottom) + ' – ' + fmt(z.zones.br2.top) +
+          '<li><span>BR2 • ' + esc(state.tf) + ' ' + fmt(z.zones.br2.bottom) + ' – ' + fmt(z.zones.br2.top) +
           '</span><span>' + zonaStatusText(z, 'br2') + '</span></li></ul>';
       } else {
-        html += '<p>Zona BR1/BR2 belum tersedia pada data ini.</p>';
+        html += '<p>Zona BR1/BR2 ' + esc(state.tf) + ' belum tersedia pada data ini.</p>';
       }
       html += '<p>Tampilan polos — analisa teknikal belum digambar. ' +
         'Klik <b>Analisa AI</b> untuk menggambar pola, harmonic, dan ' +
@@ -1863,9 +1911,13 @@
       if (state.anim) cancelAnimation();
       state.analysisRequested = false;
       state.analysis = null;
-      state.zona = computeZona(state.candles, state.tf, opts.zonaSwingLength);
+      state.evidence = null;
+      // Zona dihitung hanya dari candle TF aktif; candle TF lain
+      // (mis. sisa sebelum ganti TF) tidak pernah jadi zona chart ini.
+      state.zona = state.candlesTf === state.tf
+        ? computeZona(state.candles, state.tf, opts.zonaSwingLength) : null;
       state.busy = false;
-      analyzeBtn.disabled = false;
+      analyzeBtn.disabled = !!state.loading;
       refreshModeUI();
       draw(1);
       renderPlainPanel();
@@ -1891,6 +1943,7 @@
       'bukan jaminan pantulan/sinyal. Sinyal hanya muncul bila skor sinyal di atas 70/100 ' +
       '(skor kualitas setup, bukan probabilitas menang). Semua timeframe termasuk M1 memakai gerbang zona + skor yang sama. ' +
       'Target 1R adalah referensi, bukan janji, dan sinyal AI tidak dicatat ke Trade Performance. ' +
+      'Zona BR1/BR2 tiap timeframe hanya tampil di chart timeframe itu sendiri. ' +
       'Selalu pakai manajemen risiko.');
 
     root.appendChild(head); root.appendChild(sourceBar); root.appendChild(controls);
@@ -1927,7 +1980,11 @@
     }
 
     function loadCandles(tf, seq) {
-      var isCurrent = function () { return seq == null || seq === state.loadSeq; };
+      // Respons hanya berlaku untuk TF yang masih aktif: muatan TF yang
+      // sudah ditinggalkan (klik TF lain / refresh basi) dibuang.
+      var isCurrent = function () {
+        return (seq == null || seq === state.loadSeq) && tf === state.tf;
+      };
       if (opts.apiUrl && !opts.demoOnly && typeof fetch === 'function') {
         var url = opts.apiUrl + '?symbol=' + encodeURIComponent(state.symbol) +
           '&tf=' + encodeURIComponent(tf) + '&limit=240';
@@ -1977,23 +2034,44 @@
       // diabaikan lewat loadSeq, jadi TF terakhir yang menang.
       if (state.anim) cancelAnimation();
       state.busy = false;
-      analyzeBtn.disabled = false;
       var seq = ++state.loadSeq;
       state.tf = tf;
+      // Bersihkan SEKETIKA candle/zona/analisa TF sebelumnya, sebelum
+      // data TF baru tiba: tidak ada kedipan zona lama di chart baru,
+      // termasuk bila muatan gagal atau lambat.
+      state.candles = [];
+      state.candlesTf = null;
+      state.zona = null;
+      state.analysis = null;
+      state.evidence = null;
+      state.analysisRequested = false;
+      state.view = null;
+      state.hoverI = null;
+      state.loading = true;
+      analyzeBtn.disabled = true;
       refreshStepsText();
+      refreshModeUI();
       badge.textContent = state.symbol + ' • ' + tf;
       tfGroup.querySelectorAll('button').forEach(function (b) {
         var on = b.dataset.tf === tf;
         b.classList.toggle('is-active', on);
         b.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
+      draw(1);
+      renderPlainPanel();
       loadCandles(tf, seq).then(function (candles) {
-        if (seq !== state.loadSeq) return; // sudah diganti TF lagi
+        if (seq !== state.loadSeq || tf !== state.tf) return; // TF ditinggalkan
         state.candles = candles;
+        state.candlesTf = tf;
+        state.loading = false;
         state.view = null; // ganti TF/sumber data: zoom kembali ke bawaan
         state.hoverI = null;
         // Ganti TF selalu kembali ke tampilan polos (candle + zona saja)
         // sampai user klik Analisa AI lagi di TF ini.
+        showPlain();
+      }, function () {
+        if (seq !== state.loadSeq || tf !== state.tf) return;
+        state.loading = false;
         showPlain();
       });
     }
@@ -2044,6 +2122,9 @@
       });
     }
     function runAnalysis(animate, explicit) {
+      // Data TF aktif belum tiba / candle bukan milik TF aktif:
+      // jangan analisa (dan jangan tampilkan zona TF lain).
+      if (state.loading || state.candlesTf !== state.tf) return Promise.resolve();
       state.analysisRequested = true;
       refreshModeUI();
       if (state.busy) {
@@ -2197,8 +2278,11 @@
       var p3 = phase(prog, 0.5, 0.75);  // pola (info) + zona + S/R
       var p4 = phase(prog, 0.75, 1);    // sinyal zona
       state._penTips = [];
-      var candles = state.candles;
-      var a = state.analysisRequested ? state.analysis : null;
+      // Isolasi per TF: candle/analisa/zona TF lain tidak digambar
+      // di chart TF aktif, apa pun jalur state-nya.
+      var candles = state.candlesTf === state.tf ? state.candles : [];
+      var a = state.analysisRequested ? currentAnalysis() : null;
+      var zonaAktif = currentZona();
       var wrapW = chartWrap.clientWidth || 360;
       var cssH = wrapW < 520 ? 430 : 520;
       var dpr = Math.min(2, global.devicePixelRatio || 1);
@@ -2212,7 +2296,9 @@
       ctx.fillRect(0, 0, wrapW, cssH);
       if (!candles.length) {
         ctx.fillStyle = '#7f98a9'; ctx.font = '13px system-ui, sans-serif';
-        ctx.fillText('Tidak ada data candle.', 16, 32);
+        ctx.fillText(state.loading
+          ? 'Memuat candle ' + state.tf + '…'
+          : 'Tidak ada data candle ' + state.tf + '.', 16, 32);
         return;
       }
       var view = effectiveView();
@@ -2306,10 +2392,13 @@
       ctx.beginPath();
       ctx.rect(padL, padT, plotW, plotH);
       ctx.clip();
-      if (state.zona && (!a || state.layers.zona)) drawZona(ctx, state.zona, x, y, start, end - 1, padL, plotW, padT, plotH, minP, maxP, a ? phase(p3, 0, 0.7) : 1);
+      if (zonaAktif && (!a || state.layers.zona)) drawZona(ctx, zonaAktif, x, y, start, end - 1, padL, plotW, padT, plotH, minP, maxP, a ? phase(p3, 0, 0.7) : 1);
       var zones = global.MATARY_AI_ZONES;
       if (Array.isArray(zones)) {
         zones.forEach(function (z) {
+          // Hook zona manual juga terisolasi: hanya zona bertanda TF
+          // yang sama dengan chart aktif yang digambar.
+          if (!z || z.tf !== state.tf) return;
           if (!isNum(z.top) || !isNum(z.bottom)) return;
           var zw = plotW * (a ? phase(p3, 0, 0.7) : 1);
           if (zw <= 0) return;
@@ -2317,7 +2406,7 @@
           ctx.fillRect(padL, y(z.top), zw, Math.max(2, y(z.bottom) - y(z.top)));
           ctx.globalAlpha = a ? phase(p3, 0.4, 1) : 1;
           ctx.fillStyle = '#d6e5ee';
-          ctx.fillText((z.label || 'ZONA') + ' ' + fmt(z.bottom) + '–' + fmt(z.top), padL + 6, y(z.top) - 4);
+          ctx.fillText((z.label || 'ZONA') + ' • ' + z.tf + ' ' + fmt(z.bottom) + '–' + fmt(z.top), padL + 6, y(z.top) - 4);
           ctx.globalAlpha = 1;
         });
       }
@@ -2545,7 +2634,7 @@
         ctx.globalAlpha = phase(pr, 0.4, 1);
         ctx.fillStyle = row[3];
         ctx.font = 'bold 10px ui-monospace, monospace';
-        ctx.fillText(row[0] + ' ' + fmt(zone.bottom) + '–' + fmt(zone.top), padL + 6, y(zone.top) - 4);
+        ctx.fillText(row[0] + ' • ' + (z.tf || state.tf) + ' ' + fmt(zone.bottom) + '–' + fmt(zone.top), padL + 6, y(zone.top) - 4);
         ctx.globalAlpha = 1;
       });
       // marker break struktur (BOS/CHoCH) terakhir yang terlihat
@@ -3144,7 +3233,9 @@
 
     function renderPanel() {
       if (!state.analysisRequested) { renderPlainPanel(); return; }
-      var a = state.analysis;
+      // Analisa TF lain tidak pernah dirender di chart TF aktif.
+      var a = currentAnalysis();
+      if (!a) { renderPlainPanel(); return; }
       if (!a || !a.ok) {
         panel.innerHTML = '<div class="maa-card"><strong>Analisa belum bisa jalan.</strong><p>' +
           esc(a && a.error ? a.error : 'Data candle belum tersedia.') + '</p></div>';
@@ -3156,7 +3247,7 @@
         var t = a.trade, buy = t.bias === 'BUY';
         html += '<div class="maa-card maa-trade ' + (buy ? 'is-buy' : 'is-sell') + '">' +
           '<div class="maa-trade-head"><span class="maa-bias">' + t.bias + '</span>' +
-          '<strong>ZONA ' + esc(t.zone) + '</strong>' +
+          '<strong>ZONA ' + esc(t.zone) + ' • ' + esc(state.tf) + '</strong>' +
           '<span class="maa-score">Skor sinyal <span class="maa-count" data-count="' + t.score + '">' + t.score + '</span>/100 • ' +
           esc(t.zoneStatusLabel) + '</span></div>' +
           '<div class="maa-levels">' +
@@ -3180,7 +3271,7 @@
             : 'WAIT — belum ada setup zona aktif.';
         html += '<div class="maa-card maa-wait"><strong>' + waitTitle + '</strong>';
         if (sig && sig.nearest) {
-          html += '<p>Zona terdekat: <b>' + sig.nearest.name + ' ' + fmt(sig.nearest.bottom) +
+          html += '<p>Zona terdekat: <b>' + sig.nearest.name + ' • ' + esc(state.tf) + ' ' + fmt(sig.nearest.bottom) +
             ' – ' + fmt(sig.nearest.top) + '</b> (' + esc(sig.nearest.statusLabel) +
             '), harga ' + fmt(a.price) + ', jarak ke zona <b>' + fmt(sig.nearest.distance) + '</b>.</p>';
         }
@@ -3196,15 +3287,15 @@
           '</p></div>';
       }
       html += entryNarrativeHtml(a);
-      if (state.zona) {
-        var z = state.zona;
+      if (currentZona()) {
+        var z = currentZona();
         var zoneRows = sig && sig.zones && sig.zones.length ? sig.zones : [
           { name: 'BR1', bottom: z.zones.br1.bottom, top: z.zones.br1.top, statusLabel: '—' },
           { name: 'BR2', bottom: z.zones.br2.bottom, top: z.zones.br2.top, statusLabel: '—' }
         ];
         // Urutan tampil BR1 lalu BR2.
         zoneRows = zoneRows.slice().sort(function (x, y) { return x.name < y.name ? -1 : 1; });
-        html += '<div class="maa-card"><strong>ZONA A1 (BR1/BR2) — sumber sinyal</strong>' +
+        html += '<div class="maa-card"><strong>ZONA A1 (BR1/BR2) • ' + esc(state.tf) + ' — sumber sinyal</strong>' +
           '<p>Bias struktur: ' + esc(z.biasLabel) + ' • Arah zona: ' +
           (z.bias === 1 ? 'BUY' : z.bias === -1 ? 'SELL' : 'netral') +
           (sig && sig.state === 'ACTIVE' && sig.trade
@@ -3217,7 +3308,7 @@
                   ? ' • ditunggu: harga masuk zona untuk ' + sig.waitedDirection : '') + '</p>' +
           '<ul class="maa-candidates">' +
           zoneRows.map(function (r) {
-            return '<li><span>' + r.name + ' ' + fmt(r.bottom) + ' – ' + fmt(r.top) + '</span>' +
+            return '<li><span>' + r.name + ' • ' + esc(state.tf) + ' ' + fmt(r.bottom) + ' – ' + fmt(r.top) + '</span>' +
               '<span>' + esc(r.statusLabel) + '</span></li>';
           }).join('') +
           '</ul><p>Zona dihitung dari candle yang sama oleh zona-chart-engine.js. ' +
@@ -3265,7 +3356,8 @@
       var i = clamp(Math.round(barAtX(px)), g.start, g.end - 1);
       state.hoverI = i;
       var c = state.candles[i];
-      var rsiVal = state.analysisRequested && state.analysis && state.analysis.rsiArr ? state.analysis.rsiArr[i] : null;
+      var curA = state.analysisRequested ? currentAnalysis() : null;
+      var rsiVal = curA && curA.rsiArr ? curA.rsiArr[i] : null;
       readout.textContent = fmtTime(c.t) + ' WIB • O ' + fmt(c.o) + ' H ' + fmt(c.h) +
         ' L ' + fmt(c.l) + ' C ' + fmt(c.c) + (rsiVal != null ? ' • RSI ' + fmt(rsiVal, 1) : '');
       draw();
@@ -3362,11 +3454,21 @@
     });
 
     refreshModeUI();
+    analyzeBtn.disabled = true; // sampai candle TF awal tiba
+    draw(1);
+    renderPlainPanel();
     var initialSeq = state.loadSeq;
-    loadCandles(state.tf, initialSeq).then(function (candles) {
-      if (initialSeq !== state.loadSeq) return; // user sudah ganti TF
+    var initialTf = state.tf;
+    loadCandles(initialTf, initialSeq).then(function (candles) {
+      if (initialSeq !== state.loadSeq || initialTf !== state.tf) return;
       state.candles = candles;
+      state.candlesTf = initialTf;
+      state.loading = false;
       // Awal tampil POLOS: candle + zona saja sampai user klik Analisa AI.
+      showPlain();
+    }, function () {
+      if (initialSeq !== state.loadSeq || initialTf !== state.tf) return;
+      state.loading = false;
       showPlain();
     });
 
@@ -3406,6 +3508,7 @@
           var oldView = effectiveView();
           var wasAtLatest = oldView.end >= state.candles.length;
           state.candles = candles;
+          state.candlesTf = refreshTf;
           if (state.view && wasAtLatest) {
             state.view = { start: candles.length - oldView.count, end: candles.length };
           }
@@ -3452,6 +3555,7 @@
     swingStructure: swingStructure, volatilityRegime: volatilityRegime,
     buildConfluence: buildConfluence,
     buildZonaSignal: buildZonaSignal, computeZona: computeZona,
+    zonaMatchesTf: zonaMatchesTf, zonaForTf: zonaForTf,
     selectEvidenceLayers: selectEvidenceLayers,
     entryDisabledForTf: entryDisabledForTf,
     computeSignalScore: computeSignalScore, buildEntryNarrative: buildEntryNarrative,
