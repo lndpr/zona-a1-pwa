@@ -176,6 +176,26 @@
     return out;
   }
 
+  /* Resample mingguan: bucket Senin 00:00 UTC. Dipakai konteks W1
+     untuk analisa D1 (D1 sendiri bucket tengah malam UTC). */
+  function resampleWeekly(candles) {
+    var dayMs = 86400000, out = [], cur = null;
+    (candles || []).forEach(function (c) {
+      var dayStart = Math.floor(c.t / dayMs) * dayMs;
+      var dow = (new Date(c.t).getUTCDay() + 6) % 7; // Senin=0
+      var b = dayStart - dow * dayMs;
+      if (!cur || cur.t !== b) {
+        cur = { t: b, o: c.o, h: c.h, l: c.l, c: c.c };
+        out.push(cur);
+      } else {
+        cur.h = Math.max(cur.h, c.h);
+        cur.l = Math.min(cur.l, c.l);
+        cur.c = c.c;
+      }
+    });
+    return out;
+  }
+
   /* ================= mesin pola ================= */
 
   var PATTERN_NAMES = {
@@ -1546,7 +1566,7 @@
      terpisah tegas dari bagian zona: teks analisa tidak menyebut
      batas/nama zona dan tidak mengubah skor/sinyal (gerbang tetap
      harga di BR1/BR2 + skor > 70, dibahas di kartu zona). */
-  var DEEP_TFS = { M15: ['M30', 'H1'], M30: ['H1'], H1: ['H4'] };
+  var DEEP_TFS = { M15: ['M30', 'H1'], M30: ['H1'], H1: ['H4'], H4: ['D1'], D1: ['W1'] };
   function isDeepTf(tf) { return !!DEEP_TFS[tf]; }
 
   /* Bacaan satu timeframe besar: bias struktur swing + tren EMA. */
@@ -1763,19 +1783,23 @@
       alt: alt, sentence: sentence };
   }
 
-  /* Plan terfilter M30/H1 — kandidat edge, sedang diuji paper.
-     Definisi PERSIS backtest LAPORAN-CARI-EDGE-PLAN.md (dipilih 2025,
-     diuji 2026; belum edge terbukti):
+  /* Plan terfilter M30/H1/H4 — kandidat edge, sedang diuji paper.
+     Definisi PERSIS backtest (dipilih 2025, diuji 2026; belum edge
+     terbukti; LAPORAN-CARI-EDGE-PLAN.md + LAPORAN-PLAN-H4-D1.md):
      - M30: target tetap 1,5R dari jarak harga plan ke invalidasi swing
        awal, invalidasi swing itu sendiri, hanya keputusan sesi
        London/NY 15:00-23:59 WIB, entry sesudah candle konfirmasi <=3 bar.
      - H1: invalidasi 1xATR14, target tetap 1,5R (dari jarak ke
        invalidasi swing awal), konfirmasi <=3 bar, konteks H4 selaras.
+     - H4: invalidasi swing awal, target tetap 1,5R, konfirmasi <=3
+       bar, tanpa filter sesi/konteks (varian konteks D1 selaras
+       n<100 di backtest, tidak dijadikan aturan).
      - Konfirmasi: body >=50% range, close searah melewati close
        sebelumnya; batal bila target/invalidasi tersentuh duluan.
-     M15 tidak punya plan terfilter. Ini bagian ANALISA, bukan sinyal. */
+     M15 dan D1 tidak punya plan terfilter (D1 sampel backtest terlalu
+     kecil). Ini bagian ANALISA, bukan sinyal. */
   var FILTERED_PLAN_LABEL = 'Plan terfilter — kandidat edge, sedang diuji paper';
-  var FILTERED_TF_MINUTES = { M30: 30, H1: 60 };
+  var FILTERED_TF_MINUTES = { M30: 30, H1: 60, H4: 240 };
   function isConfirmationCandle(candle, prev, direction) {
     if (!candle || !prev) return false;
     var body = Math.abs(candle.c - candle.o), range = candle.h - candle.l;
@@ -1786,7 +1810,7 @@
         ? (candle.c < candle.o && candle.c < prev.c) : false;
   }
   function buildFilteredPlan(a, decisionClose) {
-    if (!a || (a.tf !== 'M30' && a.tf !== 'H1')) return null;
+    if (!a || (a.tf !== 'M30' && a.tf !== 'H1' && a.tf !== 'H4')) return null;
     var base = { tf: a.tf, label: FILTERED_PLAN_LABEL, eligible: false,
       direction: null, status: 'netral', missing: [], confirmWaitBars: 3,
       planPrice: isNum(a.price) ? a.price : null, target: null,
@@ -1821,12 +1845,13 @@
       if (!(wibHour >= 15 && wibHour <= 23)) {
         missing.push('di luar sesi London/New York (15:00–23:59 WIB)');
       }
-    } else {
+    } else if (a.tf === 'H1') {
       var alignment = a.deep && a.deep.context ? a.deep.context.alignment : null;
       if (alignment !== 'selaras') {
         missing.push('konteks H4 tidak selaras dengan arah plan');
       }
     }
+    // H4: tanpa syarat sesi/konteks (definisi backtest H4).
     var eligible = missing.length === 0;
     var points = (plan.main && plan.main.points ? plan.main.points.slice() : [{ di: 0, price: a.price }])
       .map(function (pt) { return { di: pt.di, price: pt.price }; });
@@ -2253,7 +2278,7 @@
     // Analisa dalam hanya M15 ke atas; M1/M5 tetap ringkas seperti semula.
     result.deep = isDeepTf(opts.tf)
       ? buildDeepAnalysis(result, opts.higherCandles) : null;
-    // Plan terfilter hanya M30/H1; statusnya masuk kartu ANALISA AI
+    // Plan terfilter hanya M30/H1/H4; statusnya masuk kartu ANALISA AI
     // sebagai bagian tersendiri, tidak dicampur bagian lain.
     result.filteredPlan = buildFilteredPlan(result, opts.decisionClose);
     if (result.deep && result.filteredPlan) {
@@ -2269,7 +2294,7 @@
 
   /* ================= UI / renderer canvas ================= */
 
-  var TF_MINUTES = { M1: 1, M5: 5, M15: 15, M30: 30, H1: 60 };
+  var TF_MINUTES = { M1: 1, M5: 5, M15: 15, M30: 30, H1: 60, H4: 240, D1: 1440 };
   var STEPS = [
     'Membaca candle & menghitung ATR/RSI/EMA',
     'Mencari swing & zona BR1/BR2',
@@ -2449,6 +2474,14 @@
             : price != null
               ? '<p>Harga terakhir <b>' + fmt(price) + '</b></p>' : '') +
           '<p class="maa-zona-note">Zona hanya ditampilkan di M1-M5.</p>' +
+          (!state.loading && state.candlesTf === state.tf &&
+            state.candles.length < 240
+            ? '<p class="maa-zona-note">Riwayat terbatas: ' +
+              state.candles.length + ' bar dari ideal 240' +
+              (state.candles.length < 60
+                ? ' — analisa belum bisa jalan sampai minimal 60 bar terkumpul (riwayat H4/D1 terbangun dari candle H1 tersimpan).'
+                : ' — analisa jalan dengan bar yang ada.') + '</p>'
+            : '') +
           '<p>Tampilan polos — analisa teknikal belum digambar. ' +
           'Klik <b>Analisa AI</b> untuk menggambar analisa timeframe ini.</p></div>';
         return;
@@ -2508,7 +2541,7 @@
       'bukan sumber sinyal, dan skor pola bukan probabilitas menang. Harmonic pattern juga hanya info area reaksi, ' +
       'bukan jaminan pantulan/sinyal. Sinyal hanya muncul bila skor sinyal di atas 70/100 ' +
       '(skor kualitas setup, bukan probabilitas menang). Sinyal zona hanya di M1 dan M5. ' +
-      'Target 1R adalah referensi, bukan janji, dan sinyal AI tidak dicatat ke Trade Performance. ' +
+      'Target 1R adalah referensi, bukan janji. Statistik paper plan terfilter M30/H1/H4 tampil terpisah di Trade Performance (satuan R, bukan P/L asli). ' +
       'Zona BR1/BR2 hanya ditampilkan di chart M1 dan M5. ' +
       'Selalu pakai manajemen risiko.');
 
@@ -2540,6 +2573,10 @@
       // adalah data M5; me-resample-nya ke 1 menit = mengarang bar, jadi
       // tanpa demoM1 kembalikan [] dan panel jujur bilang data kurang.
       if (tf === 'M1') return (opts.demoM1 && opts.demoM1.length) ? opts.demoM1 : [];
+      // H4/D1 demo dari sampel historis panjang tersendiri (demoM5
+      // hanya ~12 hari, tidak cukup untuk 240 bar H4/D1).
+      if (tf === 'H4' && opts.demoH4 && opts.demoH4.length) return opts.demoH4;
+      if (tf === 'D1' && opts.demoD1 && opts.demoD1.length) return opts.demoD1;
       if (opts.demoM5 && opts.demoM5.length) return resample(opts.demoM5, TF_MINUTES[tf]);
       if (opts.candles) return opts.candles;
       return [];
@@ -2559,7 +2596,12 @@
           return r.json();
         }).then(function (data) {
           var arr = Array.isArray(data) ? data : data.candles;
-          if (!arr || arr.length < 60) throw new Error('data candle kosong');
+          // H4/D1: riwayat live terbangun dari candle H1 tersimpan dan
+          // bisa belum 60/240 bar. Terima apa adanya (panel menyebut
+          // data terbatas) — jangan fallback demo seolah itu live, dan
+          // jangan karang bar yang belum ada.
+          var minBars = (tf === 'H4' || tf === 'D1') ? 1 : 60;
+          if (!arr || arr.length < minBars) throw new Error('data candle kosong');
           var candles = arr.map(function (c) {
             return { t: +c.t, o: +c.o, h: +c.h, l: +c.l, c: +c.c };
           });
@@ -2576,8 +2618,15 @@
                 'market tutup; analisa dari data terakhir yang tersimpan, bukan harga sekarang.', true);
             } else {
               var upd = data && data.updated_at ? +data.updated_at : latestT;
+              var limited = candles.length < 240
+                ? ' Riwayat terbatas: ' + candles.length + ' bar dari ideal 240' +
+                  (candles.length < 60
+                    ? ' — analisa belum bisa jalan sampai minimal 60 bar terkumpul.'
+                    : ' — analisa jalan dengan bar yang ada.')
+                : '';
               setSource('Data candle live dari server (' + state.symbol + ' ' + tf +
-                ') • update terakhir ' + fmtTime(upd) + ' WIB.', false);
+                ') • update terakhir ' + fmtTime(upd) + ' WIB.' + limited,
+                candles.length < 60);
             }
           }
           return candles;
@@ -2688,13 +2737,14 @@
       });
     }
     /* Candle timeframe besar untuk analisa dalam M15+. Live: ambil dari
-       endpoint candle yang sama; demo: resample data demo. H4 selalu
-       resample candle H1 yang tersedia. Gagal ambil = konteks tidak
-       tersedia (panel jujur), analisa tetap jalan. */
+       endpoint candle yang sama (H4/D1 di-resample server dari H1,
+       W1 di-resample di sini dari D1); demo: data demo per TF.
+       Gagal ambil = konteks tidak tersedia (panel jujur), analisa
+       tetap jalan. */
     var higherCache = { key: null, at: 0, data: null };
-    function fetchCandlesRaw(tf) {
+    function fetchCandlesRaw(tf, limit) {
       var url = opts.apiUrl + '?symbol=' + encodeURIComponent(state.symbol) +
-        '&tf=' + encodeURIComponent(tf) + '&limit=240';
+        '&tf=' + encodeURIComponent(tf) + '&limit=' + (limit || 240);
       return fetch(url, { cache: 'no-store' }).then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
@@ -2712,8 +2762,8 @@
       if (!opts.apiUrl || opts.demoOnly || typeof fetch !== 'function') {
         var demo = {};
         wanted.forEach(function (htf) {
-          demo[htf] = htf === 'H4'
-            ? resample(demoCandles('H1'), 240)
+          demo[htf] = htf === 'W1'
+            ? resampleWeekly(demoCandles('D1'))
             : demoCandles(htf);
         });
         return demo;
@@ -2723,10 +2773,14 @@
         return Promise.resolve(higherCache.data);
       }
       var jobs = wanted.map(function (htf) {
-        if (htf === 'H4') {
-          return Promise.resolve(resample(state.candles, 240))
-            .then(function (cs) { return [htf, cs]; });
+        if (htf === 'W1') {
+          // Konteks mingguan: resample D1 (Senin UTC). Butuh >=60 bar
+          // W1 untuk bacaan, jadi ambil 500 bar D1.
+          return fetchCandlesRaw('D1', 500)
+            .then(function (cs) { return [htf, resampleWeekly(cs)]; })
+            .catch(function () { return [htf, null]; });
         }
+        // H4/D1 di-resample server dari candle H1 tersimpan.
         return fetchCandlesRaw(htf)
           .then(function (cs) { return [htf, cs]; })
           .catch(function () { return [htf, null]; });
@@ -4321,7 +4375,8 @@
 
   var api = {
     mount: mount, analyze: analyze, ema: ema, atr: atr, rsi: rsi,
-    zigzag: zigzag, resample: resample, computeRR: computeRR,
+    zigzag: zigzag, resample: resample, resampleWeekly: resampleWeekly,
+    computeRR: computeRR,
     linreg: linreg, PATTERN_NAMES: PATTERN_NAMES,
     bollinger: bollinger, macd: macd, fibonacci: fibonacci,
     detectFVG: detectFVG, detectOrderBlock: detectOrderBlock,

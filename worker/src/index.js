@@ -1,7 +1,7 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handleCandles } from "./candles-endpoint.js";
 import { handleAiPerformance } from "./ai-performance-endpoint.js";
-import { handlePlanPaperStats, runPlanPaper } from "./plan-paper.js";
+import { handlePlanPaperStats, handlePlanPaperPublicStats, runPlanPaper } from "./plan-paper.js";
 import { ensureSignalsTable } from "./signals-schema.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
 import { handleSiteAnalytics } from "./site-analytics.js";
@@ -448,8 +448,16 @@ if (url.pathname === "/api/ai-performance" || url.pathname === "/api/ai-performa
   }
 }
 
-// PLAN PAPER INTERNAL — statistik plan terfilter M30/H1 (kandidat edge,
-// sedang diuji paper). Internal saja, wajib key, tidak tampil publik.
+// PLAN PAPER — statistik plan terfilter M30/H1 (kandidat edge, sedang
+// diuji paper). Agregat publik untuk panel terpisah Trade Performance;
+// statistik internal lengkap tetap wajib key.
+if (url.pathname === "/api/plan-paper/public-stats") {
+  try {
+    return await handlePlanPaperPublicStats(request, env);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message || e) }, 500);
+  }
+}
 if (url.pathname === "/api/plan-paper/stats") {
   try {
     return await handlePlanPaperStats(request, env);

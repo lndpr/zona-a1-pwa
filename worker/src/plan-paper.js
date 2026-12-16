@@ -1,8 +1,10 @@
-// plan-paper.js — paper internal plan terfilter M30/H1 (kandidat edge).
+// plan-paper.js — paper plan terfilter M30/H1/H4 (kandidat edge).
 //
-// INTERNAL SAJA: tidak ditampilkan di frontend publik / Trade
-// Performance. Statistik hanya lewat GET /api/plan-paper/stats dengan
-// header X-API-Key (secret yang sama dengan pola admin/EA yang ada).
+// Statistik agregat ditampilkan publik di panel terpisah Trade
+// Performance lewat GET /api/plan-paper/public-stats (hanya agregat,
+// tanpa detail trade/level/harga; tidak masuk kalender/equity P/L
+// asli). Statistik internal lengkap tetap GET /api/plan-paper/stats
+// dengan header X-API-Key (secret pola admin/EA yang ada).
 //
 // Aturan PERSIS backtest LAPORAN-CARI-EDGE-PLAN.md:
 // - M30: target 1,5R dari jarak harga plan ke invalidasi swing awal,
@@ -10,6 +12,10 @@
 //   candle konfirmasi <=3 bar.
 // - H1: invalidasi 1xATR14, target 1,5R, konfirmasi <=3 bar, konteks
 //   H4 selaras (candle H4 yang sudah close, resample dari H1).
+// - H4: invalidasi swing awal, target 1,5R, konfirmasi <=3 bar, tanpa
+//   filter sesi/konteks (LAPORAN-PLAN-H4-D1.md; n backtest tepat 100).
+//   Bar H4 di-resample dari candle H1 tersimpan, hanya yang sudah
+//   close. D1 TIDAK dicatat: sampel backtest terlalu kecil.
 // - Konfirmasi: body >=50% range, close searah melewati close
 //   sebelumnya; batal bila target/invalidasi tersentuh duluan.
 // - Satu paper aktif per TF, timeout 96 bar, biaya spread $0,35 dalam R,
@@ -21,8 +27,18 @@ import './ai-analyst-engine.js';
 
 const DB_BINDING = 'DB';
 const SYMBOL = 'XAUUSD';
-const TFS = ['M30', 'H1'];
-const TF_MS = { M30: 30 * 60 * 1000, H1: 60 * 60 * 1000, H4: 240 * 60 * 1000 };
+const TFS = ['M30', 'H1', 'H4'];
+const TF_MS = {
+  M30: 30 * 60 * 1000, H1: 60 * 60 * 1000,
+  H4: 240 * 60 * 1000, D1: 1440 * 60 * 1000,
+};
+// Konteks TF besar per TF paper (untuk analisa dalam; filter H4
+// sendiri tidak memakai konteks, definisi backtest).
+const HIGHER = {
+  M30: { tf: 'H1', minutes: 60 },
+  H1: { tf: 'H4', minutes: 240 },
+  H4: { tf: 'D1', minutes: 1440 },
+};
 const WINDOW = 240;
 const TIMEOUT_BARS = 96;
 const CONFIRM_WAIT_BARS = 3;
@@ -284,13 +300,18 @@ async function advanceActive(db, row, bars, now) {
 
 async function processTf(db, tf, now) {
   const dur = TF_MS[tf];
-  const all = await fetchCandles(db, tf);
+  // H4 di-resample dari H1 (EA tidak mengirim H4); butuh 240 bar H4
+  // = 960 candle H1 + ruang timeout, ambil 2.000. Konteks D1 dari
+  // H1 yang sama (2.000 H1 = ~83 D1, cukup untuk bacaan >=60).
+  const h1 = tf === 'M30' ? null : await fetchCandles(db, 'H1', 2000);
+  const all = tf === 'H4' ? resample(h1, 240) : await fetchCandles(db, tf);
   const bars = all.filter((b) => b.t + dur <= now); // hanya bar close
   if (bars.length < WINDOW) return { tf, skipped: 'candle kurang' };
 
   let higherBars = null;
   if (tf === 'M30') higherBars = await fetchCandles(db, 'H1');
-  else higherBars = resample(await fetchCandles(db, 'H1'), 240);
+  else if (tf === 'H1') higherBars = resample(h1, 240);
+  else higherBars = resample(h1, 1440);
 
   const state = await getState(db, tf);
   let cursor;
@@ -322,8 +343,8 @@ async function processTf(db, tf, now) {
     }
     const decisionClose = bar.t + dur;
     const higherCandles = {};
-    const hw = higherWindow(higherBars, tf === 'M30' ? 60 : 240, decisionClose);
-    if (hw) higherCandles[tf === 'M30' ? 'H1' : 'H4'] = hw;
+    const hw = higherWindow(higherBars, HIGHER[tf].minutes, decisionClose);
+    if (hw) higherCandles[HIGHER[tf].tf] = hw;
     const win = bars.slice(idx - WINDOW + 1, idx + 1);
     const res = analyst().analyze(win, {
       tf, zona: null, higherCandles, decisionClose,
@@ -403,6 +424,7 @@ export function computePlanPaperStats(rows) {
     per_tf: {
       M30: summarize(sorted.filter((r) => r.tf === 'M30')),
       H1: summarize(sorted.filter((r) => r.tf === 'H1')),
+      H4: summarize(sorted.filter((r) => r.tf === 'H4')),
     },
   };
 }
@@ -434,4 +456,63 @@ export async function handlePlanPaperStats(request, env) {
     .bind(SYMBOL)
     .all();
   return json({ ok: true, symbol: SYMBOL, ...computePlanPaperStats(results || []) });
+}
+
+/* Agregat publik untuk panel Statistik Plan Terfilter (Paper).
+   Hanya angka agregat satuan R — tanpa detail trade, level, atau
+   harga. Tabel belum ada (Worker paper belum pernah jalan) = agregat
+   kosong, bukan error. */
+function publicAggregate(stats) {
+  const pick = (x) => ({
+    n: x.n,
+    wr: x.wr,
+    total_r: x.total_r,
+    expectancy_r: x.expectancy_r,
+    pf: x.pf,
+    max_dd_r: x.max_dd_r,
+    waiting_confirm: x.waiting_confirm,
+    open: x.open,
+  });
+  return {
+    label: 'Statistik Plan Terfilter (Paper)',
+    sublabel: 'Kandidat edge M30/H1/H4 — hasil paper, bukan P/L asli',
+    unit: 'R',
+    total: pick(stats.total),
+    per_tf: {
+      M30: pick(stats.per_tf.M30),
+      H1: pick(stats.per_tf.H1),
+      H4: pick(stats.per_tf.H4),
+    },
+  };
+}
+
+export async function handlePlanPaperPublicStats(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+  if (request.method !== 'GET') {
+    return json({ ok: false, error: 'method not allowed' }, 405);
+  }
+  const empty = () => json({
+    ok: true, symbol: SYMBOL,
+    ...publicAggregate(computePlanPaperStats([])),
+  });
+  const db = env[DB_BINDING];
+  if (!db) return empty();
+  let results;
+  try {
+    ({ results } = await db
+      .prepare(
+        'SELECT * FROM plan_paper WHERE symbol = ?1 ORDER BY decision_t ASC'
+      )
+      .bind(SYMBOL)
+      .all());
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message || e))) return empty();
+    throw e;
+  }
+  return json({
+    ok: true, symbol: SYMBOL,
+    ...publicAggregate(computePlanPaperStats(results || [])),
+  });
 }
