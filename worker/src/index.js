@@ -1,6 +1,7 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handleCandles } from "./candles-endpoint.js";
-import { handleAiPerformance, evaluateAiPaperTrades } from "./ai-performance-endpoint.js";
+import { handleAiPerformance } from "./ai-performance-endpoint.js";
+import { handlePlanPaperStats, runPlanPaper } from "./plan-paper.js";
 import { ensureSignalsTable } from "./signals-schema.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
 import { handleSiteAnalytics } from "./site-analytics.js";
@@ -442,6 +443,16 @@ if (url.pathname === "/api/candles") {
 if (url.pathname === "/api/ai-performance" || url.pathname === "/api/ai-performance/record") {
   try {
     return await handleAiPerformance(request, env);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message || e) }, 500);
+  }
+}
+
+// PLAN PAPER INTERNAL — statistik plan terfilter M30/H1 (kandidat edge,
+// sedang diuji paper). Internal saja, wajib key, tidak tampil publik.
+if (url.pathname === "/api/plan-paper/stats") {
+  try {
+    return await handlePlanPaperStats(request, env);
   } catch (e) {
     return json({ ok: false, error: String(e && e.message || e) }, 500);
   }
@@ -1387,10 +1398,11 @@ ctx.waitUntil(
 runPushAlerts(env).catch(e=>console.log("PUSH CRON ERROR:",e&&e.message))
 );
 
-// Evaluasi paper trade Analis AI (TP/SL/timeout dari tabel candles).
-// Bounded + tabel sendiri; kegagalan tidak mengganggu push alerts.
+// Paper Analis AI lama dinonaktifkan 16 Des 2026 (data D1 dibiarkan).
+// Paper internal plan terfilter M30/H1 (kandidat edge) dievaluasi di
+// sini, terisolasi: kegagalannya tidak mengganggu push alerts di atas.
 ctx.waitUntil(
-evaluateAiPaperTrades(env).catch(e=>console.log("AI PAPER CRON ERROR:",e&&e.message))
+runPlanPaper(env).catch(e=>console.log("PLAN PAPER CRON ERROR:",e&&e.message))
 );
 
 }

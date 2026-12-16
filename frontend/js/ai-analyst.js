@@ -1763,6 +1763,95 @@
       alt: alt, sentence: sentence };
   }
 
+  /* Plan terfilter M30/H1 — kandidat edge, sedang diuji paper.
+     Definisi PERSIS backtest LAPORAN-CARI-EDGE-PLAN.md (dipilih 2025,
+     diuji 2026; belum edge terbukti):
+     - M30: target tetap 1,5R dari jarak harga plan ke invalidasi swing
+       awal, invalidasi swing itu sendiri, hanya keputusan sesi
+       London/NY 15:00-23:59 WIB, entry sesudah candle konfirmasi <=3 bar.
+     - H1: invalidasi 1xATR14, target tetap 1,5R (dari jarak ke
+       invalidasi swing awal), konfirmasi <=3 bar, konteks H4 selaras.
+     - Konfirmasi: body >=50% range, close searah melewati close
+       sebelumnya; batal bila target/invalidasi tersentuh duluan.
+     M15 tidak punya plan terfilter. Ini bagian ANALISA, bukan sinyal. */
+  var FILTERED_PLAN_LABEL = 'Plan terfilter — kandidat edge, sedang diuji paper';
+  var FILTERED_TF_MINUTES = { M30: 30, H1: 60 };
+  function isConfirmationCandle(candle, prev, direction) {
+    if (!candle || !prev) return false;
+    var body = Math.abs(candle.c - candle.o), range = candle.h - candle.l;
+    if (!(range > 0) || body < 0.5 * range) return false;
+    return direction === 'BUY'
+      ? (candle.c > candle.o && candle.c > prev.c)
+      : direction === 'SELL'
+        ? (candle.c < candle.o && candle.c < prev.c) : false;
+  }
+  function buildFilteredPlan(a, decisionClose) {
+    if (!a || (a.tf !== 'M30' && a.tf !== 'H1')) return null;
+    var base = { tf: a.tf, label: FILTERED_PLAN_LABEL, eligible: false,
+      direction: null, status: 'netral', missing: [], confirmWaitBars: 3,
+      planPrice: isNum(a.price) ? a.price : null, target: null,
+      invalidation: null, swingInvalidation: null, riskSwing: null,
+      points: null, arrowLabel: null, sentence: '' };
+    var plan = a.plan;
+    if (!plan || !plan.direction || !plan.alt ||
+        !isNum(plan.alt.invalidation) || !isNum(a.price) || !(a.atr > 0)) {
+      base.missing.push('arah plan belum jelas');
+      base.sentence = 'Arah plan belum jelas — belum ada kandidat plan terfilter, ' +
+        'tunggu break struktur yang jelas dulu.';
+      return base;
+    }
+    var buy = plan.direction === 'BUY', sgn = buy ? 1 : -1;
+    var swingInv = plan.alt.invalidation;
+    var riskSwing = Math.abs(a.price - swingInv);
+    if (!(riskSwing > 0) || (buy ? swingInv >= a.price : swingInv <= a.price)) {
+      base.missing.push('arah plan belum jelas');
+      base.sentence = 'Arah plan belum jelas — belum ada kandidat plan terfilter.';
+      return base;
+    }
+    var target = a.price + sgn * 1.5 * riskSwing;
+    var invalidation = a.tf === 'H1' ? a.price - sgn * a.atr : swingInv;
+    var missing = [];
+    if (a.tf === 'M30') {
+      var closeMs = isNum(decisionClose) ? decisionClose
+        : (a.candles && a.candles.length
+          ? a.candles[a.candles.length - 1].t + FILTERED_TF_MINUTES.M30 * 60000
+          : null);
+      var wibHour = closeMs == null ? null
+        : new Date(closeMs + 7 * 3600000).getUTCHours();
+      if (!(wibHour >= 15 && wibHour <= 23)) {
+        missing.push('di luar sesi London/New York (15:00–23:59 WIB)');
+      }
+    } else {
+      var alignment = a.deep && a.deep.context ? a.deep.context.alignment : null;
+      if (alignment !== 'selaras') {
+        missing.push('konteks H4 tidak selaras dengan arah plan');
+      }
+    }
+    var eligible = missing.length === 0;
+    var points = (plan.main && plan.main.points ? plan.main.points.slice() : [{ di: 0, price: a.price }])
+      .map(function (pt) { return { di: pt.di, price: pt.price }; });
+    points[points.length - 1] = { di: points[points.length - 1].di, price: target };
+    base.direction = plan.direction;
+    base.eligible = eligible;
+    base.status = eligible ? 'menunggu-konfirmasi' : 'tidak-memenuhi';
+    base.missing = missing;
+    base.target = target;
+    base.invalidation = invalidation;
+    base.swingInvalidation = swingInv;
+    base.riskSwing = riskSwing;
+    base.points = eligible ? points : null;
+    base.arrowLabel = eligible ? 'Plan terfilter → ' + fmt(target) : null;
+    base.sentence = eligible
+      ? 'Memenuhi syarat awal ' + plan.direction + ' — menunggu candle konfirmasi ' +
+        'dalam 3 bar berikutnya (body ≥50% range, close searah melewati close ' +
+        'sebelumnya); target 1,5R di ' + fmt(target) + ', invalidasi ' +
+        fmt(invalidation) + '. Batal bila target/invalidasi tersentuh sebelum konfirmasi.'
+      : 'Tidak memenuhi syarat awal ' + plan.direction + ': ' + missing.join('; ') +
+        '. Target 1,5R andaikata ' + fmt(target) + ', invalidasi ' +
+        fmt(invalidation) + ' — hanya bacaan arah, bukan kandidat paper.';
+    return base;
+  }
+
   /* Analisa dalam M15+: bagian-bagian kartu ANALISA AI. Teksnya bebas
      dari nama/batas zona (itu urusan kartu zona). */
   function buildDeepAnalysis(a, higherCandles) {
@@ -2164,6 +2253,14 @@
     // Analisa dalam hanya M15 ke atas; M1/M5 tetap ringkas seperti semula.
     result.deep = isDeepTf(opts.tf)
       ? buildDeepAnalysis(result, opts.higherCandles) : null;
+    // Plan terfilter hanya M30/H1; statusnya masuk kartu ANALISA AI
+    // sebagai bagian tersendiri, tidak dicampur bagian lain.
+    result.filteredPlan = buildFilteredPlan(result, opts.decisionClose);
+    if (result.deep && result.filteredPlan) {
+      result.deep.sections.unshift({ kind: 'filtered',
+        title: FILTERED_PLAN_LABEL,
+        items: [result.filteredPlan.sentence] });
+    }
     if (result.deep && result.deep.drawnLevels.length) {
       result.evidence.liquidity = true;
     }
@@ -3436,6 +3533,13 @@
         var altTip = path(plan.alt.points, altPr, '#9db8c6', 1.6, [5, 5], 0.65);
         if (altPr >= 1) label(plan.alt.label, altTip, '#9db8c6', !buy);
       }
+      // Panah plan terfilter (kandidat edge) dibedakan visual: emas tebal.
+      var fp = a.filteredPlan;
+      if (fp && fp.eligible && fp.points) {
+        var fpPr = phase(prog, 0.55, 1);
+        var fpTip = path(fp.points, fpPr, '#f5c451', 3.4, [10, 4], 0.98);
+        if (fpPr >= 1) label(fp.arrowLabel, fpTip, '#f5c451', buy);
+      }
       ctx.font = '10px ui-monospace, monospace';
     }
 
@@ -4234,6 +4338,9 @@
     isDeepTf: isDeepTf, higherTfContext: higherTfContext,
     premiumDiscount: premiumDiscount, liquidityLevels: liquidityLevels,
     buildDeepAnalysis: buildDeepAnalysis, buildPlan: buildPlan,
+    buildFilteredPlan: buildFilteredPlan,
+    isConfirmationCandle: isConfirmationCandle,
+    FILTERED_PLAN_LABEL: FILTERED_PLAN_LABEL,
     pullbackFib: pullbackFib,
     SIGNAL_SCORE_THRESHOLD: SIGNAL_SCORE_THRESHOLD,
     zonaStatusLabel: zonaStatusLabel

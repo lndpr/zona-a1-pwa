@@ -14,12 +14,11 @@
 //   3) (opsional, disarankan) di scheduled() cron tiap menit:
 //        ctx.waitUntil(evaluateAiPaperTrades(env).catch(...));
 //
-// Entry timeframe M1 DIMATIKAN (keputusan user 15 Des 2026): record
-// paper baru dengan tf=M1 ditolak server. Paper M1 lama tetap dievaluasi
-// (TP/SL/timeout) dan tampil di GET seperti biasa.
-// Gerbang skor sinyal: paper zona BR1/BR2 baru wajib membawa score
-// sinyal aktual 71-100 (sinyal hanya muncul bila skor > 70); score
-// <=70 atau kosong ditolak server. Paper lama score null tetap tampil.
+// DINONAKTIFKAN (keputusan user 16 Des 2026): sinyal AI tidak lagi
+// dicatat/ditampilkan di Trade Performance. POST record ditolak 410
+// agar frontend lama tidak bisa mencatat paper baru. Data lama di D1
+// TIDAK dihapus; GET tetap tersedia untuk riwayat internal, tapi
+// frontend tidak lagi memakainya.
 //
 // Kontrak:
 //   POST /api/ai-performance/record   (publik, dipanggil frontend web)
@@ -564,8 +563,14 @@ export async function handleAiPerformance(request, env) {
   if (!isRecord && request.method !== 'GET') {
     return json({ ok: false, error: 'method not allowed' }, 405);
   }
+  if (isRecord) {
+    return json(
+      { ok: false, recorded: false, error: 'pencatatan paper Analis AI dinonaktifkan' },
+      410
+    );
+  }
   const db = env[DB_BINDING];
   if (!db) return json({ ok: false, error: 'D1 binding not found' }, 500);
   await ensureTable(db);
-  return isRecord ? handleRecord(request, env, db) : handleGet(request, env, db);
+  return handleGet(request, env, db);
 }

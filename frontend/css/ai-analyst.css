@@ -144,4 +144,6 @@
 .maa-narr-struct h4{color:#7eefff}
 .maa-narr-elliott{border-left-color:#c4b5fd}
 .maa-narr-elliott h4{color:#ddd6fe}
+.maa-narr-filtered{border-left-color:#f5c451;background:rgba(245,196,81,.07)}
+.maa-narr-filtered h4{color:#f5c451}
 .maa-zona-note{color:#7f98a9;font-size:12px;margin:2px 0 8px}
