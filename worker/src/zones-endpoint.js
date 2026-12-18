@@ -77,12 +77,30 @@ function cleanZone(z) {
 
 const validSymbol = (s) => typeof s === 'string' && /^[A-Za-z0-9._]{3,20}$/.test(s);
 
-async function ensureTable(db) {
-  await db
-    .prepare(
-      'CREATE TABLE IF NOT EXISTS zone_snapshots (symbol TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)'
-    )
-    .run();
+const readyByDb = new WeakMap();
+function ensureTable(db) {
+  // v22: CREATE TABLE hanya sekali per isolate, bukan tiap request.
+  let ready = readyByDb.get(db);
+  if (!ready) {
+    ready = (async () => {
+      await db.batch([
+        db.prepare(
+          'CREATE TABLE IF NOT EXISTS zone_snapshots (symbol TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)'
+        ),
+        db.prepare(
+          'CREATE TABLE IF NOT EXISTS zone_trigger_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, triggered INTEGER NOT NULL DEFAULT 0, trigger_price REAL, triggered_at INTEGER, last_seen INTEGER NOT NULL)'
+        ),
+        db.prepare(
+          'CREATE INDEX IF NOT EXISTS idx_zone_trigger_symbol ON zone_trigger_state (symbol, triggered, last_seen)'
+        ),
+      ]);
+    })().catch((e) => {
+      readyByDb.delete(db);
+      throw e;
+    });
+    readyByDb.set(db, ready);
+  }
+  return ready;
 }
 
 export async function handleZones(request, env) {
@@ -199,8 +217,7 @@ export async function handleZones(request, env) {
     }
     // Status TRIGGERED berasal dari state persisten D1, bukan dari browser.
     try {
-      await db.prepare('CREATE TABLE IF NOT EXISTS zone_trigger_state (zone_key TEXT PRIMARY KEY, symbol TEXT NOT NULL, triggered INTEGER NOT NULL DEFAULT 0, trigger_price REAL, triggered_at INTEGER, last_seen INTEGER NOT NULL)').run();
-      const { results: states } = await db.prepare('SELECT zone_key, trigger_price, triggered_at FROM zone_trigger_state WHERE symbol = ?1 AND triggered = 1').bind(symbol).all();
+      const { results: states } = await db.prepare('SELECT zone_key, trigger_price, triggered_at FROM zone_trigger_state WHERE symbol = ?1 AND triggered = 1 AND last_seen >= ?2').bind(symbol, Date.now() - STALE_AFTER_SEC * 1000).all();
       const triggered = new Map(states.map(x => [x.zone_key, x]));
       zones = zones.map(z => {
         const out = { ...z };

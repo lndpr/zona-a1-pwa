@@ -22,6 +22,10 @@
 //        header: X-API-Key: <secret>
 //        body:   { symbol, tf, candles: [{t, o, h, l, c}, ...] }
 //        -> { ok, stored, symbol, tf, latest_t }
+//        v21 hemat: atau satu kiriman semua TF sekaligus
+//        body:   { symbol, batches: [{ tf, candles: [...] }, ...] }
+//        -> { ok, stored, symbol, results: [{ tf, stored, latest_t }] }
+//        Format lama tetap diterima (EA lama tidak rusak).
 //
 // Secret yang diterima (urutan prioritas):
 //   env.CANDLES_API_KEY || env.ZONES_API_KEY || env.API_SECRET || env.API_KEY
@@ -106,7 +110,22 @@ function safeEqual(a, b) {
   return diff === 0 && x.length > 0;
 }
 
-async function ensureTable(db) {
+const readyByDb = new WeakMap();
+function ensureTable(db) {
+  // v22: migrasi/PRAGMA hanya sekali per isolate, bukan tiap request
+  // (sebelumnya tiap GET/POST candle membaca skema dari D1).
+  let ready = readyByDb.get(db);
+  if (!ready) {
+    ready = migrateTable(db).catch((e) => {
+      readyByDb.delete(db);
+      throw e;
+    });
+    readyByDb.set(db, ready);
+  }
+  return ready;
+}
+
+async function migrateTable(db) {
   await db.batch([
     db.prepare(
       'CREATE TABLE IF NOT EXISTS candles (' +
@@ -207,19 +226,42 @@ export async function handleCandles(request, env) {
     let limit = parseInt(url.searchParams.get('limit') || '240', 10);
     if (!Number.isFinite(limit)) limit = 240;
     limit = Math.min(500, Math.max(60, limit));
+    // v22 hemat D1: ?since=<epoch ms> = ambil hanya candle t >= since
+    // (refresh incremental frontend sesudah muatan pertama; biasanya
+    // 1-3 bar, bukan 240). Tanpa since perilaku lama persis.
+    let since = Number(url.searchParams.get('since'));
+    if (!Number.isFinite(since) || since <= 0) since = null;
+    if (since !== null && since < 1e12) since = since * 1000;
 
     // H4/D1: resample dari H1 tersimpan, hanya bar yang sudah close.
     const resampled = tf === 'H4' || tf === 'D1';
     const sourceTf = resampled ? 'H1' : tf;
     const sourceLimit = resampled ? limit * (TF_MS[tf] / TF_MS.H1) : limit;
-    const { results } = await db
-      .prepare(
-        'SELECT t, o, h, l, c, updated_at FROM candles ' +
-          'WHERE symbol = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3'
-      )
-      .bind(symbol, sourceTf, sourceLimit)
-      .all();
-    const rows = (results || []).slice().reverse(); // urut naik untuk chart
+    let results;
+    if (since !== null) {
+      // H4/D1: mundur ke awal bucket agar resample bucket terakhir
+      // utuh. Batas baris tetap sourceLimit sebagai pengaman.
+      const sourceSince = resampled
+        ? Math.floor(since / TF_MS[tf]) * TF_MS[tf] : since;
+      ({ results } = await db
+        .prepare(
+          'SELECT t, o, h, l, c, updated_at FROM candles ' +
+            'WHERE symbol = ?1 AND tf = ?2 AND t >= ?3 ' +
+            'ORDER BY t ASC LIMIT ?4'
+        )
+        .bind(symbol, sourceTf, sourceSince, sourceLimit)
+        .all());
+    } else {
+      ({ results } = await db
+        .prepare(
+          'SELECT t, o, h, l, c, updated_at FROM candles ' +
+            'WHERE symbol = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3'
+        )
+        .bind(symbol, sourceTf, sourceLimit)
+        .all());
+      results = (results || []).slice().reverse();
+    }
+    const rows = results || []; // urut naik untuk chart
     const candles = resampled
       ? resampleClosed(rows, TF_MS[tf], now).slice(-limit)
       : rows.map((r) => ({ t: r.t, o: r.o, h: r.h, l: r.l, c: r.c }));
@@ -237,8 +279,9 @@ export async function handleCandles(request, env) {
         count: candles.length,
         // H4/D1: asal resample + jujur bila riwayat belum ideal 240 bar.
         ...(resampled
-          ? { resampled_from: 'H1', limited: candles.length < limit }
+          ? { resampled_from: 'H1', limited: since === null && candles.length < limit }
           : {}),
+        ...(since !== null ? { since } : {}),
         updated_at: updatedAt,
         age_sec: updatedAt ? Math.max(0, Math.round((now - updatedAt) / 1000)) : null,
         stale,
@@ -270,28 +313,47 @@ export async function handleCandles(request, env) {
 
   const symbol = normalizeSymbol(body && body.symbol);
   if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
-  const tf = String((body && body.tf) || '').toUpperCase();
-  if (!POST_TFS.includes(tf)) {
-    return json({ ok: false, error: 'tf POST tidak didukung (pakai M1/M5/M15/M30/H1; H4/D1 hasil resample GET)' }, 400);
-  }
-  if (!Array.isArray(body.candles) || body.candles.length === 0) {
-    return json({ ok: false, error: 'candles harus array tidak kosong' }, 400);
-  }
-  if (body.candles.length > MAX_BATCH) {
-    return json({ ok: false, error: `maksimal ${MAX_BATCH} candle per batch` }, 400);
-  }
 
-  // Validasi semua dulu; satu invalid = seluruh batch ditolak (dengan indeks).
-  // Duplikat t dalam satu batch: yang terakhir menang.
-  const byT = new Map();
-  for (let i = 0; i < body.candles.length; i++) {
-    const cleaned = cleanCandle(body.candles[i], TF_MS[tf], now, MAX_AGE_MS[tf]);
-    if (cleaned.error) {
-      return json({ ok: false, error: `candle[${i}] tidak valid: ${cleaned.error}` }, 400);
-    }
-    byT.set(cleaned.t, cleaned);
+  // v21 hemat request: satu POST boleh membawa semua timeframe sekaligus
+  //   { symbol, batches: [{ tf, candles: [...] }, ...] }
+  // Format lama satu TF { symbol, tf, candles } tetap diterima persis
+  // (EA lama tidak rusak). Semua batch divalidasi dulu; satu invalid =
+  // seluruh kiriman ditolak, tidak ada yang tersimpan sebagian.
+  const rawBatches = Array.isArray(body && body.batches)
+    ? body.batches
+    : [{ tf: body && body.tf, candles: body && body.candles }];
+  if (!rawBatches.length || rawBatches.length > POST_TFS.length) {
+    return json({ ok: false, error: `batches harus 1-${POST_TFS.length} timeframe` }, 400);
   }
-  const candles = [...byT.values()].sort((a, b) => a.t - b.t);
+  const seenTf = new Set();
+  const batches = [];
+  for (const raw of rawBatches) {
+    const tf = String((raw && raw.tf) || '').toUpperCase();
+    if (!POST_TFS.includes(tf)) {
+      return json({ ok: false, error: 'tf POST tidak didukung (pakai M1/M5/M15/M30/H1; H4/D1 hasil resample GET)' }, 400);
+    }
+    if (seenTf.has(tf)) {
+      return json({ ok: false, error: `tf ${tf} dobel dalam satu kiriman` }, 400);
+    }
+    seenTf.add(tf);
+    if (!Array.isArray(raw.candles) || raw.candles.length === 0) {
+      return json({ ok: false, error: `candles ${tf} harus array tidak kosong` }, 400);
+    }
+    if (raw.candles.length > MAX_BATCH) {
+      return json({ ok: false, error: `maksimal ${MAX_BATCH} candle per batch` }, 400);
+    }
+    // Validasi semua dulu; satu invalid = seluruh kiriman ditolak.
+    // Duplikat t dalam satu batch: yang terakhir menang.
+    const byT = new Map();
+    for (let i = 0; i < raw.candles.length; i++) {
+      const cleaned = cleanCandle(raw.candles[i], TF_MS[tf], now, MAX_AGE_MS[tf]);
+      if (cleaned.error) {
+        return json({ ok: false, error: `candle ${tf}[${i}] tidak valid: ${cleaned.error}` }, 400);
+      }
+      byT.set(cleaned.t, cleaned);
+    }
+    batches.push({ tf, candles: [...byT.values()].sort((a, b) => a.t - b.t) });
+  }
 
   const upsert =
     'INSERT INTO candles (symbol, tf, t, o, h, l, c, updated_at) ' +
@@ -299,25 +361,36 @@ export async function handleCandles(request, env) {
     'ON CONFLICT (symbol, tf, t) DO UPDATE SET ' +
     'o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c, ' +
     'updated_at = excluded.updated_at';
-  const stmts = candles.map((cd) =>
-    db.prepare(upsert).bind(symbol, tf, cd.t, cd.o, cd.h, cd.l, cd.c, now)
-  );
-  // Prune baris melewati retensi TF ini (H1 600 hari, lain 14 hari).
-  stmts.push(
-    db
-      .prepare('DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3')
-      .bind(symbol, tf, now - RETENTION_MS[tf])
-  );
-  // D1 batch per 100 statement agar batch besar (500) tetap aman.
+  const stmts = [];
+  for (const batch of batches) {
+    for (const cd of batch.candles) {
+      stmts.push(db.prepare(upsert).bind(symbol, batch.tf, cd.t, cd.o, cd.h, cd.l, cd.c, now));
+    }
+    // Prune baris melewati retensi TF ini (H1 600 hari, lain 14 hari).
+    stmts.push(
+      db
+        .prepare('DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3')
+        .bind(symbol, batch.tf, now - RETENTION_MS[batch.tf])
+    );
+  }
+  // D1 batch per 100 statement agar batch besar tetap aman.
   for (let i = 0; i < stmts.length; i += 100) {
     await db.batch(stmts.slice(i, i + 100));
   }
 
+  const results = batches.map((batch) => ({
+    tf: batch.tf,
+    stored: batch.candles.length,
+    latest_t: batch.candles[batch.candles.length - 1].t,
+  }));
+  // Format lama satu TF: respons lama persis { ok, stored, symbol, tf, latest_t }.
+  if (!Array.isArray(body.batches)) {
+    return json({ ok: true, stored: results[0].stored, symbol, tf: results[0].tf, latest_t: results[0].latest_t });
+  }
   return json({
     ok: true,
-    stored: candles.length,
+    stored: results.reduce((n, r) => n + r.stored, 0),
     symbol,
-    tf,
-    latest_t: candles[candles.length - 1].t,
+    results,
   });
 }

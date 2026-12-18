@@ -16,7 +16,7 @@ import {
 
 const enc = new TextEncoder();
 const EMPTY_BODY_HASH = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"; // SHA-256 body kosong, base64url
-const ZONE_REFRESH_MS = 5000;   // zona dibaca ulang dari D1 paling cepat tiap 5 dtk (+ langsung saat EA kirim snapshot)
+const ZONE_REFRESH_MS = 30000;  // v22 hemat D1: zona dibaca ulang tiap 30 dtk (snapshot EA baru tetap langsung lewat /refresh; heartbeat EA 60 dtk, basi 180 dtk)
 const FLUSH_MS = 30000;         // refresh last_seen zona di D1
 const STALE_MS = 90000;         // tidak ada pesan 90 dtk -> koneksi dianggap mati, sambung ulang
 const WATCHDOG_MS = 20000;      // alarm pengecek koneksi
@@ -367,7 +367,7 @@ export class TickWatcher {
     this.zonesAt = now;
     this.zones = zones;
 
-    const { results } = await db.prepare("SELECT zone_key, triggered, trigger_price, triggered_at, last_seen FROM zone_trigger_state WHERE symbol=?").bind(SYMBOL).all();
+    const { results } = await db.prepare("SELECT zone_key, triggered, trigger_price, triggered_at, last_seen FROM zone_trigger_state WHERE symbol=? AND last_seen>=?").bind(SYMBOL, now - STALE_AFTER_SEC * 1000).all();
     const rowMap = new Map(results.map((r) => [r.zone_key, r]));
     const rowKeys = new Set(rowMap.keys());
     this.triggered = new Set(results.filter((r) => r.triggered).map((r) => r.zone_key));
@@ -378,8 +378,8 @@ export class TickWatcher {
     // Pengumuman zona adalah siklus terpisah dari trigger harga.
     const announcementKeys = [...new Set(zones.map((z) => z.announcementKey).filter(Boolean))];
     const announcedRows = await db.prepare(
-      "SELECT zone_key, announced_at, last_seen FROM zone_announcement_state WHERE symbol=?"
-    ).bind(SYMBOL).all();
+      "SELECT zone_key, announced_at, last_seen FROM zone_announcement_state WHERE symbol=? AND last_seen>=?"
+    ).bind(SYMBOL, now - STALE_AFTER_SEC * 1000).all();
     const announcedMap = new Map((announcedRows.results || []).map((r) => [r.zone_key, r]));
     const announcedKeys = new Set(announcedMap.keys());
     // Migrasikan key lama (chart_id|TF|BLOCK|BIAS) ke key stabil baru (TF|BLOCK|BIAS)
@@ -442,7 +442,9 @@ export class TickWatcher {
           "INSERT INTO zone_announcement_state (zone_key, symbol, announced_at, last_seen) VALUES (?, ?, ?, ?) " +
           "ON CONFLICT(zone_key) DO UPDATE SET symbol=excluded.symbol, announced_at=excluded.announced_at, last_seen=excluded.last_seen"
         ).bind(z.announcementKey, SYMBOL, now, now));
-      } else if (z.announcementKey) {
+      } else if (z.announcementKey && flush) {
+        // v22: last_seen pengumuman cukup diperbarui saat flush 30 dtk,
+        // bukan tiap reload (hemat rows written D1).
         stmts.push(db.prepare(
           "UPDATE zone_announcement_state SET last_seen=? WHERE symbol=? AND zone_key=?"
         ).bind(now, SYMBOL, z.announcementKey));

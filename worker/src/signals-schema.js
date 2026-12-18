@@ -55,6 +55,11 @@ const CREATE_TABLE =
 const INDEXES = [
   'CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals (created_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_signals_ticket ON signals (ticket)',
+  // v22 hemat D1: kalender/equity/by-date memfilter status+closed_at,
+  // base_lot = MIN(lot) — tanpa index ini semua memindai tabel penuh.
+  'CREATE INDEX IF NOT EXISTS idx_signals_status_closed ON signals (status, closed_at)',
+  'CREATE INDEX IF NOT EXISTS idx_signals_closed ON signals (closed_at)',
+  'CREATE INDEX IF NOT EXISTS idx_signals_lot ON signals (lot)',
 ];
 
 const readyByDb = new WeakMap();

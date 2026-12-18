@@ -64,6 +64,9 @@ export function ensureSchema(db) {
         db.prepare("CREATE TABLE IF NOT EXISTS market_schedule_state (id INTEGER PRIMARY KEY CHECK(id=1), market_state TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS usd_holiday_push_state (event_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS push_last (id INTEGER PRIMARY KEY, title TEXT, body TEXT, tag TEXT, ts INTEGER)"),
+        // v22 hemat D1: TickWatcher membaca state per symbol+last_seen.
+        db.prepare("CREATE INDEX IF NOT EXISTS idx_zone_trigger_symbol_seen ON zone_trigger_state (symbol, last_seen)"),
+        db.prepare("CREATE INDEX IF NOT EXISTS idx_zone_announce_symbol_seen ON zone_announcement_state (symbol, last_seen)"),
       ])
       .then(async () => {
         // Migrasi tabel lama agar zona yang sempat hilang bisa diberi grace period.

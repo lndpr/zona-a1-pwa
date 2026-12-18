@@ -28,8 +28,10 @@ const NEWS_ALLOW_HOSTS = new Set([
 "translate.googleapis.com"
 ]);
 
-const NEWS_RSS_TTL = 120;
-const NEWS_FETCH_TTL = 60;
+/* v21 hemat: cache berita server-side lebih panjang (upstream jarang
+   dipukul; penghematan request Worker utama dari interval frontend). */
+const NEWS_RSS_TTL = 600;
+const NEWS_FETCH_TTL = 300;
 
 
 function newsClean(x){
@@ -313,7 +315,7 @@ const CORS_HEADERS = {
 
 
 
-function json(data, status = 200){
+function json(data, status = 200, extraHeaders = {}){
 
 return new Response(
 JSON.stringify(data),
@@ -321,7 +323,8 @@ JSON.stringify(data),
 status,
 headers:{
 "Content-Type":"application/json",
-...CORS_HEADERS
+...CORS_HEADERS,
+...extraHeaders
 }
 }
 );
@@ -1089,7 +1092,7 @@ LIMIT ?
 
 return json({
 signals:results
-});
+},200,{"Cache-Control":"public, max-age=10"});
 
 
 }
@@ -1170,9 +1173,9 @@ WHERE
 
 status='CLOSED'
 
-AND DATE(closed_at) >= ?
+AND closed_at >= ?
 
-AND DATE(closed_at) <= ?
+AND closed_at < date(?, '+1 day')
 
 GROUP BY DATE(closed_at)
 
@@ -1199,7 +1202,7 @@ year,
 month,
 base_lot: baseRow ? baseRow.base_lot : null,
 calendar:results
-});
+},200,{"Cache-Control":"public, max-age=60"});
 
 }
 
@@ -1243,8 +1246,8 @@ result
 FROM signals
 WHERE status='CLOSED'
 AND profit IS NOT NULL
-AND DATE(closed_at) >= ?
-AND DATE(closed_at) <= ?
+AND closed_at >= ?
+AND closed_at < date(?, '+1 day')
 ORDER BY closed_at ASC, id ASC
 `
 )
@@ -1260,7 +1263,7 @@ year,
 month,
 base_lot: baseRow ? baseRow.base_lot : null,
 trades: results
-});
+},200,{"Cache-Control":"public, max-age=60"});
 
 }
 
@@ -1296,11 +1299,11 @@ await env.DB.prepare(
 `
 SELECT *
 FROM signals
-WHERE DATE(closed_at)=?
+WHERE closed_at >= ? AND closed_at < date(?, '+1 day')
 ORDER BY id DESC
 `
 )
-.bind(date)
+.bind(date,date)
 .all();
 
 

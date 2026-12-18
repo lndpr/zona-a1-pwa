@@ -1936,6 +1936,24 @@ img,iframe,video,canvas,svg{max-width:100%}
  <div id="matary-ai-analyst"></div>
  <noscript><p style="padding:12px 16px;color:#7f98a9;font-size:12px">Aktifkan JavaScript untuk melihat chart analisa otomatis.</p></noscript>
 </section>
+<script id="a1-hemat-request">
+/* v21 hemat request Cloudflare: satu pengatur polling bersama.
+   Semua polling jaringan berhenti saat tab hidden dan refresh sekali
+   saat tab kembali terlihat (bila sudah lewat ambang). Poll zona
+   gabungan menyimpan hasil terakhir di window.A1ZonesLatest agar
+   pengamat trigger + Analis AI memakai data yang sama, tanpa fetch
+   /api/zones sendiri-sendiri. */
+window.A1Poll=function(fn,ms){
+ var last=0;
+ function run(){ if(document.hidden)return; last=Date.now(); try{fn();}catch(e){} }
+ var timer=setInterval(run,ms);
+ document.addEventListener('visibilitychange',function(){
+  if(!document.hidden && Date.now()-last>=Math.min(ms,30000)) run();
+ });
+ return timer;
+};
+window.A1ZonesLatest=null;
+</script>
 <script src="zona-chart-engine.js"></script>
 <script src="js/ai-analyst-demo-data.js"></script>
 <script src="js/ai-analyst.js"></script>
@@ -1951,6 +1969,7 @@ img,iframe,video,canvas,svg{max-width:100%}
        modul otomatis memakai data demo historis berlabel jelas; data live
        yang basi juga dilabeli peringatan. Samakan host dengan API_BASE. */
     apiUrl: 'https://zona-a1-signal-api.landungprakoso14.workers.dev/api/candles',
+    zonesUrl: 'https://zona-a1-signal-api.landungprakoso14.workers.dev/api/zones',
     demoM5: window.MATARY_AI_DEMO_M5 || [],
     demoM1: window.MATARY_AI_DEMO_M1 || [],
     demoH4: window.MATARY_AI_DEMO_H4 || [],
@@ -2027,7 +2046,7 @@ img,iframe,video,canvas,svg{max-width:100%}
       <h3>Statistik Plan Terfilter (Paper)</h3>
       <span class="section-tag">PAPER • R</span>
     </div>
-    <p class="a1-pp-sub">Kandidat edge M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
+    <p class="a1-pp-sub">Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
     <div id="a1PlanPaperBody"><div class="a1-pp-empty">Memuat statistik paper…</div></div>
    </section>
 
@@ -2513,7 +2532,11 @@ async function loadHistory(){
   updateTodayStats();
  }catch(err){console.warn("History load error",err);feedOpen.innerHTML=`<div class="empty">Gagal memuat sinyal. Menunggu koneksi…</div>`}
 }
+let streamOpen=false;
 async function syncSignals(){
+ /* v21 hemat: sinyal live datang lewat WebSocket /api/stream.
+    Polling ini hanya cadangan bila stream mati. */
+ if(streamOpen)return;
  try{const r=await fetch(`${API_BASE}/api/signals?limit=100`);const d=await r.json();if(d.signals)applySignals(d.signals)}catch(e){}
 }
 
@@ -2756,7 +2779,7 @@ function setLive(ok){
 function connectStream(){
  const url=API_BASE.replace(/^http/,"ws")+"/api/stream";let ws;
  try{ws=new WebSocket(url)}catch(e){setLive(false);return}
- ws.onopen=()=>setLive(true);
+ ws.onopen=()=>{streamOpen=true;setLive(true);};
  ws.onmessage=e=>{try{
   const s=JSON.parse(e.data),key=tradeKey(s);
   const isBrandNew=!entries.has(key);
@@ -2771,7 +2794,7 @@ function connectStream(){
   updatePulseState();
   updateTimeline();
  }catch(err){}};
- ws.onclose=()=>{setLive(false);setTimeout(connectStream,3000)};ws.onerror=()=>setLive(false);
+ ws.onclose=()=>{streamOpen=false;setLive(false);syncSignals();setTimeout(connectStream,3000)};ws.onerror=()=>{streamOpen=false;setLive(false)};
 }
 function setHistoryTitle(date){
  const head=document.querySelector("#signalFeedHistory")?.closest("section")?.querySelector(".section-head h3");
@@ -2806,7 +2829,7 @@ async function loadTradeCalendar(){
 
  let stats=[],baseLot=0;
  try{
-  const r=await fetch(`${API_BASE}/api/trade-calendar?year=${year}&month=${month+1}`,{cache:"no-store"});
+  const r=await fetch(`${API_BASE}/api/trade-calendar?year=${year}&month=${month+1}`);
   const data=await r.json();
   stats=Array.isArray(data.calendar)?data.calendar:[];
   baseLot=Number(data.base_lot)||0;
@@ -2873,9 +2896,13 @@ async function loadTradeCalendar(){
    hanya mengosongkan panel ini, Trade Performance tetap jalan. */
 async function loadPlanPaperStats(){
  const body=document.getElementById("a1PlanPaperBody"); if(!body)return;
+ /* v21 hemat: statistik paper cukup 1x/5 menit (paper dievaluasi cron
+    tiap menit, angka panel tidak perlu segar per menit). */
+ if(Date.now()-(loadPlanPaperStats._at||0)<300000)return;
+ loadPlanPaperStats._at=Date.now();
  let d=null;
  try{
-  const r=await fetch(`${API_BASE}/api/plan-paper/public-stats`,{cache:"no-store"});
+  const r=await fetch(`${API_BASE}/api/plan-paper/public-stats`);
   if(!r.ok)throw new Error("HTTP "+r.status);
   d=await r.json();
   if(!d||d.ok!==true||!d.per_tf||!d.total)throw new Error("format tidak dikenal");
@@ -2907,16 +2934,18 @@ async function loadPlanPaperStats(){
  };
  if(!d.total.n){
   body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup — pencatatan paper baru dimulai.</div>'
-   +`<div class="a1-pp-status">M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
+   +`<div class="a1-pp-status">M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
   return;
  }
  body.innerHTML='<div class="a1-pp-rows">'
+  +row("M5",d.per_tf.M5||{})
+  +row("M15",d.per_tf.M15||{})
   +row("M30",d.per_tf.M30||{})
   +row("H1",d.per_tf.H1||{})
   +row("H4",d.per_tf.H4||{})
   +row("TOTAL",d.total,true)
   +'</div>'
-  +`<div class="a1-pp-status">Status aktif — M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
+  +`<div class="a1-pp-status">Status aktif — M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
 }
 
 async function loadEquityCurve(year,month){
@@ -2924,7 +2953,7 @@ async function loadEquityCurve(year,month){
  const $=id=>document.getElementById(id);
  let trades=[],baseLot=0;
  try{
-  const r=await fetch(`${API_BASE}/api/trade-equity?year=${year}&month=${month}`,{cache:"no-store"});
+  const r=await fetch(`${API_BASE}/api/trade-equity?year=${year}&month=${month}`);
   const d=await r.json();
   trades=Array.isArray(d.trades)?d.trades:[];
   baseLot=Number(d.base_lot)||0;
@@ -3048,7 +3077,7 @@ document.querySelectorAll(".reveal").forEach(e=>io.observe(e));
 calendarViewDate=new Date(new Date().getFullYear(),new Date().getMonth(),1);
 
 
-updateTodayLine();loadHistory();loadTradeCalendar();connectStream();setInterval(syncSignals,20000);setInterval(loadTradeCalendar,60000);setInterval(updateSessionMonitor,1000);setInterval(updatePulseState,1200);setInterval(updateTimeline,1800);updateSessionMonitor();updatePulseState();updateTimeline();startMarketPulse();setInterval(updateTodayLine,1000);setInterval(updateLiveHub,1200);
+updateTodayLine();loadHistory();loadTradeCalendar();connectStream();A1Poll(syncSignals,120000);A1Poll(loadTradeCalendar,600000);setInterval(updateSessionMonitor,1000);setInterval(updatePulseState,1200);setInterval(updateTimeline,1800);updateSessionMonitor();updatePulseState();updateTimeline();startMarketPulse();setInterval(updateTodayLine,1000);setInterval(updateLiveHub,1200);
 </script>
 
 
@@ -3428,7 +3457,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
    events=[...dedup.values()].sort((a,b)=>(parseDate(a)?.getTime()||0)-(parseDate(b)?.getTime()||0));
    if(events.length){
     status.innerHTML='<i style="background:#56e6b6;box-shadow:0 0 8px rgba(86,230,182,.5)"></i> KALENDER USD · ACTIVE';
-    updatedText='USD CALENDAR · '+fmtDate(new Date(),{hour:'2-digit',minute:'2-digit',second:'2-digit'})+' WIB · AUTO 30S';
+    updatedText='USD CALENDAR · '+fmtDate(new Date(),{hour:'2-digit',minute:'2-digit',second:'2-digit'})+' WIB · AUTO 5M';
     $('a1CalUpdated').textContent=updatedText;
     render();
    }else{
@@ -3447,7 +3476,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
 
  root.querySelectorAll('.a1-cal-filter').forEach(btn=>btn.addEventListener('click',()=>{windowDays=btn.dataset.window;root.querySelectorAll('.a1-cal-filter').forEach(b=>b.classList.toggle('active',b===btn));render();}));
  setInterval(()=>{if(events.length)render();},60000); // refresh countdown "dalam Xm"
- load();setInterval(load,30000);
+ load();A1Poll(load,300000);
 })();
 </script>
 
@@ -3587,7 +3616,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
   if(status)status.innerHTML='<i></i> '+(ok?'LIVE DATA':'RETRYING');
   set('a1MiUpdated',new Date().toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta',hour:'2-digit',minute:'2-digit',second:'2-digit'})+' WIB');
  }
- loadCalendar();refresh();setInterval(refresh,60000);setInterval(updateCountdown,1000);setInterval(loadCalendar,300000);
+ loadCalendar();refresh();A1Poll(refresh,180000);setInterval(updateCountdown,1000);A1Poll(loadCalendar,900000);
 })();
 </script>
 
@@ -3990,7 +4019,7 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
    translateArticles();
    const now=new Date();
    $('a1NewsUpdated').textContent='UPDATED '+now.toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit',second:'2-digit',timeZone:'Asia/Jakarta'})+' WIB';
-   $('a1NewsClock').textContent=(resultStories.length?'HASIL LIVE':'OTOMATIS 2M')+' ↻';
+   $('a1NewsClock').textContent=(resultStories.length?'HASIL LIVE':'OTOMATIS 10M')+' ↻';
   }finally{loading=false;}
  }
 
@@ -4001,9 +4030,8 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
  (()=>{const saved=loadSavedLive();articles=saved.sort((a,b)=>b.date-a.date);})();
  render();translateArticles();load();loadCalendarResults();
  $('a1NewsClock').addEventListener('click',()=>{lastLoad=0;load();loadCalendarResults();});
- document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-lastLoad>60000)load();});
- setInterval(load,120000);
- setInterval(loadCalendarResults,60000);
+ A1Poll(load,600000);
+ A1Poll(loadCalendarResults,300000);
  setInterval(()=>{if(articles.length||resultStories.length)render()},30000);
 })();
 </script>
@@ -4151,9 +4179,13 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
   const symbol=symbolEl.value;connection.className="a1-zone-connection";connection.innerHTML="<i></i> SYNCING DATA";
   try{const res=await fetch(API+"?symbol="+encodeURIComponent(symbol),{cache:"no-store"});if(!res.ok)throw new Error("HTTP "+res.status);const data=await res.json(),zones=Array.isArray(data.zones)?data.zones:[],online=!data.stale&&zones.length>0;
    connection.className="a1-zone-connection "+(online?"online":"offline");connection.innerHTML="<i></i> "+(online?"LIVE / CONNECTED":(zones.length?"DATA STALE":"NO ACTIVE ZONES"));updated.textContent="Update: "+(data.updated_at?new Date(data.updated_at).toLocaleString("id-ID"):"—");render(zones);
+   /* v21 hemat: satu poll zona untuk dashboard + pengamat trigger +
+      Analis AI (sumber sama persis, tidak ada fetch /api/zones lain). */
+   window.A1ZonesLatest={symbol:symbol,data:data,at:Date.now()};
+   document.dispatchEvent(new CustomEvent("a1:zones",{detail:window.A1ZonesLatest}));
   }catch(err){connection.className="a1-zone-connection offline";connection.innerHTML="<i></i> API ERROR";updated.textContent="Tidak dapat mengambil data zona";content.innerHTML='<div class="a1-zones-empty"><i class="fa-solid fa-triangle-exclamation"></i><b>Koneksi zona gagal</b><span>'+esc(err.message||"Periksa Worker API.")+'</span></div>';$("a1KpiTf").textContent=$("a1KpiBuy").textContent=$("a1KpiSell").textContent=$("a1KpiFresh").textContent="—";}
  }
- symbolEl.addEventListener("change",load);refresh&&refresh.addEventListener("click",load);load();setInterval(load,20000);
+ symbolEl.addEventListener("change",load);refresh&&refresh.addEventListener("click",load);load();A1Poll(load,30000);
 })();
 </script>
 
@@ -4177,9 +4209,15 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
  function paint(){if(!btn)return;btn.classList.toggle("on",on);btn.setAttribute("aria-pressed",on?"true":"false");btn.innerHTML='<i class="fa-solid fa-bell'+(on?'':'-slash')+'"></i> '+(on?'ALERT ON':'ALERT OFF');}
  function seenMap(){try{return JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){return {}}}
  function saveSeen(x){try{localStorage.setItem(KEY,JSON.stringify(x))}catch(e){}}
- async function poll(){try{var r=await fetch(BASE+"/api/zones?symbol="+SYMBOL,{cache:"no-store"});if(!r.ok)return;var data=await r.json();if(data.stale)return;var seen=seenMap(),now=Date.now();(data.zones||[]).forEach(function(z){[['BR1','br1'],['BR2','br2']].forEach(function(pair){var block=pair[0],st=String(z['status_'+pair[1]]||'').toUpperCase(),tr=z['trigger_'+pair[1]]||{},at=Number(tr.at||0);if(st!=='TRIGGERED'||!at)return;var boxz=z[pair[1]]||{},id=[z.chart_id||z.tf,z.tf,block,z.bias,boxz.top,boxz.bottom].join('|'),stamp=String(at);if(seen[id]!==stamp){seen[id]=stamp;if(on&&now-at<180000)toast(z,block,tr);}})});saveSeen(seen);}catch(e){console.warn('A1 trigger observer',e);}}
+ function poll(data){try{if(!data||data.stale)return;var seen=seenMap(),now=Date.now();(data.zones||[]).forEach(function(z){[['BR1','br1'],['BR2','br2']].forEach(function(pair){var block=pair[0],st=String(z['status_'+pair[1]]||'').toUpperCase(),tr=z['trigger_'+pair[1]]||{},at=Number(tr.at||0);if(st!=='TRIGGERED'||!at)return;var boxz=z[pair[1]]||{},id=[z.chart_id||z.tf,z.tf,block,z.bias,boxz.top,boxz.bottom].join('|'),stamp=String(at);if(seen[id]!==stamp){seen[id]=stamp;if(on&&now-at<180000)toast(z,block,tr);}})});saveSeen(seen);}catch(e){console.warn('A1 trigger observer',e);}}
  if(btn)btn.addEventListener("click",function(){on=!on;try{localStorage.setItem("a1_zone_alert",on?"on":"off")}catch(e){}unlock();paint();});
- paint();poll();setInterval(poll,12000);
+ paint();
+ /* v21 hemat: trigger dibaca dari poll zona gabungan 30 dtk (toast
+    tetap muncul, maks ~30 dtk sesudah trigger tercatat server). */
+ document.addEventListener("a1:zones",function(ev){
+  if(ev.detail&&ev.detail.symbol===SYMBOL)poll(ev.detail.data);
+ });
+ if(window.A1ZonesLatest&&window.A1ZonesLatest.symbol===SYMBOL)poll(window.A1ZonesLatest.data);
  window.A1ZoneAlert={test:function(){toast({bias:'BUY',tf:'M1',trigger_br1:{price:0}},'BR1',{});}};
 })();
 </script>
