@@ -11,6 +11,13 @@
 //   - Key EA dibaca dari secret `env.ZONES_API_KEY`, fallback `env.API_KEY`.
 //     Isi dengan nilai yang sama dengan input ZP_ApiKey di EA (sebaiknya key terpisah dari key sinyal).
 //   - Tabel dibuat otomatis saat pertama kali dipanggil (CREATE TABLE IF NOT EXISTS).
+//
+// Simbol (v27): whitelist HANYA XAUUSD + BTCUSD, suffix broker
+// dinormalisasi (BTCUSDm/BTCUSDc/BTCUSD.pro -> BTCUSD) di GET dan
+// POST; simbol lain = 400. Snapshot terpisah per simbol (PK symbol).
+// Zona BTC M1/M5 hanya ada bila EA zona di-attach di chart BTCUSD;
+// belum ada data = zones [] + stale (panel jujur, tidak dikarang).
+// Push alerts / TickWatcher tetap XAUUSD saja (tidak diubah di sini).
 
 const DB_BINDING = 'DB';
 const STALE_AFTER_SEC = 180;           // EA heartbeat tiap 60 dtk; lewat 180 dtk dianggap offline
@@ -75,7 +82,17 @@ function cleanZone(z) {
   };
 }
 
-const validSymbol = (s) => typeof s === 'string' && /^[A-Za-z0-9._]{3,20}$/.test(s);
+export function normalizeSymbol(raw) {
+  let sym = String(raw || '').trim().toUpperCase();
+  if (sym.includes('.')) sym = sym.split('.')[0];
+  const m = sym.match(/^([A-Z0-9]{6})[MC]$/);
+  if (m) sym = m[1];
+  return sym;
+}
+export const SUPPORTED_SYMBOLS = ['XAUUSD', 'BTCUSD'];
+const validSymbol = (s) => SUPPORTED_SYMBOLS.includes(s);
+const SYMBOL_ERROR =
+  'symbol tidak didukung (hanya XAUUSD/BTCUSD; suffix m/c/.pro dinormalisasi)';
 
 const readyByDb = new WeakMap();
 function ensureTable(db) {
@@ -123,8 +140,8 @@ export async function handleZones(request, env) {
       return json({ ok: false, error: 'invalid json' }, 400);
     }
 
-    const symbol = String(body.symbol || '').toUpperCase();
-    if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+    const symbol = normalizeSymbol(body.symbol);
+    if (!validSymbol(symbol)) return json({ ok: false, error: SYMBOL_ERROR }, 400);
     const now = Date.now();
 
     const previous = await db
@@ -193,8 +210,8 @@ export async function handleZones(request, env) {
   // ---- GET: untuk dashboard ----
   if (request.method === 'GET') {
     const url = new URL(request.url);
-    const symbol = String(url.searchParams.get('symbol') || 'XAUUSD').toUpperCase();
-    if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+    const symbol = normalizeSymbol(url.searchParams.get('symbol') || 'XAUUSD');
+    if (!validSymbol(symbol)) return json({ ok: false, error: SYMBOL_ERROR }, 400);
 
     const row = await db
       .prepare('SELECT payload, updated_at FROM zone_snapshots WHERE symbol = ?1')

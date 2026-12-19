@@ -15,6 +15,12 @@
    zona BUY/SELL dan close terakhir di dalam zonanya. Plan terfilter
    M5/M15/M30/H1/H4 yang lolos syarat + candle konfirmasi menjadi sinyal entri
    tersendiri di kartu ANALISA AI (kandidat edge, sedang diuji paper).
+   SIMBOL (v27, 19 Des 2026): XAUUSD + BTCUSD saja. Selector simbol di
+   Analis AI; ganti simbol kembali polos, candle/zona/plan pakem per
+   simbol+TF (kunci localStorage per simbol). Aturan plan terfilter BTC
+   sama persis kandidat emas tetapi BELUM teruji di BTC — label jujur
+   "aturan dari emas, belum teruji di BTC, uji paper" di panel/kartu
+   sinyal. Zona BTC M1/M5 hanya dari EA zona chart BTCUSD.
    M1 BOLEH entry (keputusan user 16 Des 2026, membatalkan aturan
    15 Des 2026): gerbangnya sama persis TF lain — klik Analisa AI,
    harga masuk BR1/BR2 searah bias struktur, dan skor sinyal > 70.
@@ -52,7 +58,32 @@
   function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
   function fmt(n, d) {
     if (!isNum(n)) return '-';
+    // Ribuan + 2 desimal untuk XAUUSD dan BTCUSD (mis. 97,123.45).
     return n.toLocaleString('en-US', { minimumFractionDigits: d == null ? 2 : d, maximumFractionDigits: d == null ? 2 : d });
+  }
+
+  /* Simbol yang didukung Analis AI (v27): hanya XAUUSD + BTCUSD.
+     Normalisasi suffix broker sama seperti Worker: BTCUSDm/BTCUSDc/
+     BTCUSD.pro -> BTCUSD, XAUUSDm -> XAUUSD. Simbol lain tidak
+     didukung (mount jatuh ke XAUUSD; Worker menjawab 400). */
+  var SUPPORTED_SYMBOLS = ['XAUUSD', 'BTCUSD'];
+  function normalizeSymbol(raw) {
+    var sym = String(raw || '').trim().toUpperCase();
+    if (sym.indexOf('.') >= 0) sym = sym.split('.')[0];
+    var m = sym.match(/^([A-Z0-9]{6})[MC]$/);
+    if (m) sym = m[1];
+    return sym;
+  }
+  function isSupportedSymbol(raw) {
+    return SUPPORTED_SYMBOLS.indexOf(normalizeSymbol(raw)) >= 0;
+  }
+  var BTC_UNTESTED_NOTE =
+    'aturan dari emas, belum teruji di BTC, uji paper';
+  function btcNoteSuffix(symbol) {
+    return normalizeSymbol(symbol) === 'BTCUSD'
+      ? ' Catatan BTCUSD: ' + BTC_UNTESTED_NOTE +
+        ' — bukan kandidat yang sudah teruji di BTC.'
+      : '';
   }
 
   function ema(values, period) {
@@ -946,7 +977,9 @@
         return { time: Math.floor(c.t / 1000), open: c.o, high: c.h, low: c.l, close: c.c };
       });
       var swingLen = swingOverride || ({ M1: 50, M5: 30 })[tf] || 20;
-      var z = engine.compute(mapped, { swingLength: swingLen });
+      // orientByBias (gabungan zip Claude v14, 18 Des 2026): sisi zona
+      // lokal/demo selalu searah bias struktur, tidak berlawanan dashboard.
+      var z = engine.compute(mapped, { swingLength: swingLen, orientByBias: true });
       if (!z || !z.ready) return null;
       // Tandai TF asal: zona ini hanya boleh tampil di chart TF ini.
       z.tf = tf || null;
@@ -1827,6 +1860,18 @@
       kind: prev && prev.type !== last.type ? 'CHoCH' : 'BOS' };
   }
 
+  function elliottInvalidSide(el) {
+    var bullishCount = el.direction === 'Bullish';
+    var below = el.phase === 'abc' ? !bullishCount : bullishCount;
+    return below ? 'di bawah' : 'di atas';
+  }
+  /* Hitungan yang close terakhirnya sudah menembus invalidasinya gugur:
+     tidak boleh dipakai/digambar/disebut sebagai bacaan aktif. */
+  function elliottBreached(el, price) {
+    if (!el || el.status === 'none' || !isNum(el.invalidation) || !isNum(price)) return false;
+    return elliottInvalidSide(el) === 'di bawah' ? price < el.invalidation : price > el.invalidation;
+  }
+
   /* Skenario alternatif Elliott bila hitungan utama ambigu. */
   function elliottAlternative(el) {
     if (!el || el.status === 'none') return null;
@@ -1874,7 +1919,37 @@
     var liq = liquidityLevels(a.candles, a.swings, a.price, a.atr);
     var ahead = buy ? liq.above : liq.below;
     var behind = buy ? liq.below : liq.above;
-    var target = ahead ? ahead.price : a.price + sgn * 1.5 * a.atr;
+    /* Target rencana utama BUKAN likuiditas terdekat (v23, keluhan
+       user 18 Des 2026: origin plan pindah tiap candle karena target
+       swing terdekat kena dalam 1 bar saat tren, lalu plan baru
+       terbentuk di candle berikutnya menuju swing berikutnya).
+       Target = likuiditas belum tersapu pertama yang jaraknya
+       >= 1,5x ATR; likuiditas terdekat tetap disebut sebagai
+       rintangan pertama dan tetap jadi target plan terfilter M15
+       (definisi backtest tidak berubah, lihat nearestTarget). */
+    var nearestTarget = ahead ? ahead.price : null;
+    var target = null, targetKind = null;
+    var tolLiq = 0.15 * a.atr;
+    var unsweptAhead = (a.swings || []).filter(function (sw) {
+      if (sw.type !== (buy ? 'H' : 'L')) return false;
+      if (buy ? sw.price < a.price + 1.5 * a.atr
+              : sw.price > a.price - 1.5 * a.atr) return false;
+      for (var ci = sw.i + 1; ci < a.candles.length; ci++) {
+        if (buy ? a.candles[ci].c > sw.price + tolLiq
+                : a.candles[ci].c < sw.price - tolLiq) return false;
+      }
+      return true;
+    }).sort(function (x, y) {
+      return Math.abs(x.price - a.price) - Math.abs(y.price - a.price);
+    });
+    if (unsweptAhead.length) {
+      target = unsweptAhead[0].price;
+      targetKind = 'likuiditas ' + (buy ? 'swing high' : 'swing low') +
+        ' belum tersapu';
+    } else {
+      target = a.price + sgn * 1.5 * a.atr;
+      targetKind = 'proyeksi 1,5× ATR';
+    }
     // Koreksi/pullback dulu bila harga jenuh searah: area premium untuk
     // BUY / discount untuk SELL, RSI jenuh, atau Elliott fase koreksi.
     var pd = premiumDiscount(a);
@@ -1983,7 +2058,11 @@
         ? ' koreksi dulu ke sekitar ' + fmt(mainPts[1].price) + ', lalu '
         : ' langsung ') +
       (buy ? 'naik' : 'turun') + ' menuju ' + fmt(target) +
-      (ahead ? ' (' + ahead.kind + ')' : ' (proyeksi 1,5× ATR)') +
+      ' (' + targetKind + ')' +
+      (nearestTarget != null && Math.abs(nearestTarget - target) > 0.01
+        ? '; rintangan pertama likuiditas terdekat ' +
+          fmt(nearestTarget) + ' (' + ahead.kind + ')'
+        : '') +
       (alt ? '; batal bila close ' + (buy ? 'di bawah ' : 'di atas ') +
         fmt(alt.markerInvalidation) + ', arah berbalik menuju ' +
         fmt(alt.target) + ' (' + alt.targetKind + ').'
@@ -2013,6 +2092,7 @@
     }
     return { direction: dir, pullback: pullback,
       main: { points: mainPts, target: target,
+        nearestTarget: nearestTarget, targetKind: targetKind,
         label: 'Rencana utama → ' + fmt(target) },
       alt: alt, geometry: geometry, sentence: sentence };
   }
@@ -2041,6 +2121,12 @@
      Kandidat M5/M15 tipis (+0,038R/+0,032R, gagal spread $0,70) —
      label kandidat wajib, bukan edge terbukti. Ini bagian ANALISA. */
   var FILTERED_PLAN_LABEL = 'Plan terfilter — kandidat edge, sedang diuji paper';
+  var FILTERED_PLAN_LABEL_BTC =
+    'Plan terfilter BTCUSD — ' + BTC_UNTESTED_NOTE;
+  function filteredPlanLabel(symbol) {
+    return normalizeSymbol(symbol) === 'BTCUSD'
+      ? FILTERED_PLAN_LABEL_BTC : FILTERED_PLAN_LABEL;
+  }
   var FILTERED_TF_MINUTES = { M5: 5, M15: 15, M30: 30, H1: 60, H4: 240 };
   var FILTERED_CONFIRM_WAIT = { M5: 6, M15: 3, M30: 3, H1: 3, H4: 3 };
   function isConfirmationCandle(candle, prev, direction) {
@@ -2054,7 +2140,8 @@
   }
   function buildFilteredPlan(a, decisionClose, higherCandles) {
     if (!a || !FILTERED_TF_MINUTES[a.tf]) return null;
-    var base = { tf: a.tf, label: FILTERED_PLAN_LABEL, eligible: false,
+    var base = { tf: a.tf, symbol: normalizeSymbol(a.symbol || 'XAUUSD'),
+      label: filteredPlanLabel(a.symbol), eligible: false,
       direction: null, status: 'netral', missing: [],
       confirmWaitBars: FILTERED_CONFIRM_WAIT[a.tf] || 3,
       targetLabel: a.tf === 'M5' ? '2R'
@@ -2079,7 +2166,7 @@
         !isNum(plan.alt.invalidation) || !isNum(a.price) || !(a.atr > 0)) {
       base.missing.push('arah plan belum jelas');
       base.sentence = 'Arah plan belum jelas — belum ada kandidat plan terfilter, ' +
-        'tunggu break struktur yang jelas dulu.';
+        'tunggu break struktur yang jelas dulu.' + btcNoteSuffix(base.symbol);
       return base;
     }
     var buy = plan.direction === 'BUY', sgn = buy ? 1 : -1;
@@ -2087,16 +2174,19 @@
     var riskSwing = Math.abs(a.price - swingInv);
     if (!(riskSwing > 0) || (buy ? swingInv >= a.price : swingInv <= a.price)) {
       base.missing.push('arah plan belum jelas');
-      base.sentence = 'Arah plan belum jelas — belum ada kandidat plan terfilter.';
+      base.sentence = 'Arah plan belum jelas — belum ada kandidat plan terfilter.' +
+        btcNoteSuffix(base.symbol);
       return base;
     }
     var target = a.tf === 'M5' ? a.price + sgn * 2 * riskSwing
-      : a.tf === 'M15' ? (plan.main ? plan.main.target : null)
+      : a.tf === 'M15' ? (plan.main
+          ? (isNum(plan.main.nearestTarget)
+            ? plan.main.nearestTarget : plan.main.target) : null)
       : a.price + sgn * 1.5 * riskSwing;
     if (!isNum(target) || (buy ? target <= a.price : target >= a.price)) {
       base.missing.push('target tidak searah plan');
       base.sentence = 'Target plan terfilter belum searah — belum ada ' +
-        'kandidat plan terfilter.';
+        'kandidat plan terfilter.' + btcNoteSuffix(base.symbol);
       return base;
     }
     var invalidation = a.tf === 'H1' ? a.price - sgn * a.atr : swingInv;
@@ -2164,15 +2254,23 @@
       ? 'Memenuhi syarat awal ' + plan.direction + ' — menunggu candle konfirmasi ' +
         'dalam ' + base.confirmWaitBars + ' bar berikutnya (body ≥50% range, close searah melewati close ' +
         'sebelumnya); target ' + base.targetLabel + ' di ' + fmt(target) + ', invalidasi ' +
-        fmt(invalidation) + '. Batal bila target/invalidasi tersentuh sebelum konfirmasi.'
+        fmt(invalidation) + '. Batal bila target/invalidasi tersentuh sebelum konfirmasi.' +
+        btcNoteSuffix(base.symbol)
       : 'Tidak memenuhi syarat awal ' + plan.direction + ': ' + missing.join('; ') +
         '. Target ' + base.targetLabel + ' andaikata ' + fmt(target) + ', invalidasi ' +
-        fmt(invalidation) + ' — hanya bacaan arah, bukan kandidat paper.';
+        fmt(invalidation) + ' — hanya bacaan arah, bukan kandidat paper.' +
+        btcNoteSuffix(base.symbol);
     return base;
   }
 
   var FILTERED_SIGNAL_LABEL =
     'Sinyal entri plan terfilter — kandidat edge, sedang diuji paper';
+  var FILTERED_SIGNAL_LABEL_BTC =
+    'Sinyal entri plan terfilter BTCUSD — ' + BTC_UNTESTED_NOTE;
+  function filteredSignalLabel(symbol) {
+    return normalizeSymbol(symbol) === 'BTCUSD'
+      ? FILTERED_SIGNAL_LABEL_BTC : FILTERED_SIGNAL_LABEL;
+  }
   function fmtWibTime(t) {
     if (!isNum(t)) return '-';
     return new Date(t).toLocaleString('id-ID', {
@@ -2210,7 +2308,8 @@
         if (!fp || !fp.eligible || !fp.direction ||
             !isNum(fp.target) || !isNum(fp.invalidation)) continue;
         active = {
-          state: 'waiting', tf: tf, direction: fp.direction,
+          state: 'waiting', tf: tf, symbol: fp.symbol || null,
+          direction: fp.direction,
           decisionI: i, decisionT: candles[i].t,
           planPrice: fp.planPrice, target: fp.target,
           invalidation: fp.invalidation,
@@ -2275,6 +2374,8 @@
   function applyFilteredSignal(fp, sig, currentPrice) {
     if (!fp || !sig) return fp;
     var out = Object.assign({}, fp);
+    out.symbol = normalizeSymbol(sig.symbol || fp.symbol || 'XAUUSD');
+    out.label = filteredPlanLabel(out.symbol);
     if (sig.confirmWaitBars) out.confirmWaitBars = sig.confirmWaitBars;
     if (sig.targetLabel) out.targetLabel = sig.targetLabel;
     out.signal = sig;
@@ -2296,7 +2397,8 @@
         fmtWibTime(sig.decisionT) + ' (body ≥50% range, close searah ' +
         'melewati close sebelumnya); target ' + out.targetLabel + ' di ' + fmt(sig.target) +
         ', invalidasi ' + fmt(sig.invalidation) +
-        '. Belum sinyal entri sebelum konfirmasi lolos.';
+        '. Belum sinyal entri sebelum konfirmasi lolos.' +
+        btcNoteSuffix(out.symbol);
     } else if (sig.state === 'active') {
       out.eligible = true;
       out.status = 'sinyal-aktif';
@@ -2306,10 +2408,11 @@
       out.arrowLabel = 'Sinyal entri ' + sig.direction +
         ' plan terfilter → ' + fmt(sig.target);
       out.points = [{ di: 0, price: currentPrice }, { di: 11, price: sig.target }];
-      out.sentence = FILTERED_SIGNAL_LABEL + ': ' + sig.direction +
+      out.sentence = filteredSignalLabel(out.symbol) + ': ' + sig.direction +
         ' aktif. Entry ' + fmt(sig.entry) + ' (close candle konfirmasi ' +
         fmtWibTime(sig.entryT) + '), stop/invalidasi ' +
-        fmt(sig.invalidation) + ', target ' + out.targetLabel + ' ' + fmt(sig.target) + '.';
+        fmt(sig.invalidation) + ', target ' + out.targetLabel + ' ' + fmt(sig.target) + '.' +
+        btcNoteSuffix(out.symbol);
     } else {
       out.eligible = false;
       out.status = sig.state === 'closed' ? 'selesai' : 'batal';
@@ -2320,7 +2423,8 @@
         ? 'Sinyal entri plan terfilter ' + sig.direction + ' selesai: '
         : 'Kandidat plan terfilter ' + sig.direction + ' batal: ') +
         sig.outcome + ' pada candle ' + fmtWibTime(sig.exitT) +
-        ' — tidak lagi ditampilkan sebagai sinyal aktif.';
+        ' — tidak lagi ditampilkan sebagai sinyal aktif.' +
+        btcNoteSuffix(out.symbol);
     }
     return out;
   }
@@ -2340,7 +2444,7 @@
     }) + ' WIB';
   }
   function planTouchStatus(direction, target, invalidation, candlesAfter,
-      tf, now, atrVal, currentPrice) {
+      tf, now, atrVal, currentPrice, closeInvalidation) {
     var buy = direction === 'BUY';
     var dur = TF_DURATION_MINUTES[tf] ? TF_DURATION_MINUTES[tf] * 60000 : null;
     var ref = isNum(now) ? now : Date.now();
@@ -2359,8 +2463,13 @@
     for (var i = 0; i < list.length; i++) {
       var c = list[i];
       var hitTgt = buy ? c.h >= target : c.l <= target;
-      var hitInv = isNum(invalidation) &&
-        (buy ? c.l <= invalidation : c.h >= invalidation);
+      /* Rencana utama: batal hanya bila CLOSE menembus invalidasi
+         (sesuai kalimat plan "batal bila close di bawah/di atas");
+         sumbu/wick saja tidak membatalkan dan tidak melepas kunci.
+         Plan terfilter tetap sentuh high/low (definisi paper). */
+      var hitInv = isNum(invalidation) && (closeInvalidation
+        ? (buy ? c.c < invalidation : c.c > invalidation)
+        : (buy ? c.l <= invalidation : c.h >= invalidation));
       if (!hitTgt && !hitInv) continue;
       out.state = hitTgt && hitInv ? 'both'
         : hitTgt ? 'target' : 'invalidated';
@@ -2388,7 +2497,7 @@
     var st = planTouchStatus(plan.direction, plan.main.target,
       plan.alt ? (isNum(plan.alt.markerInvalidation)
         ? plan.alt.markerInvalidation : plan.alt.invalidation) : null,
-      candlesAfter, tf, now, atrVal, currentPrice);
+      candlesAfter, tf, now, atrVal, currentPrice, true);
     plan.status = st;
     var target = plan.main.target;
     if (st.state === 'target') {
@@ -2499,6 +2608,67 @@
     return fp;
   }
 
+  /* Garis level TP/SL plan untuk chart (v26, permintaan user
+     "di chart kasih SL invalidation sama TP plannya"): rencana utama
+     TP hijau + SL invalidasi merah berlabel "(close)", plan
+     terfilter menunggu/aktif TP/SL emas. Level yang sama persis
+     digabung satu garis berlabel gabungan agar tidak dobel.
+     Status tercapai/batal mengikuti penanda yang sudah ada. */
+  function planLevelLines(a) {
+    var lines = [];
+    if (!a) return lines;
+    function add(kind, price, label, color) {
+      if (!isNum(price)) return;
+      var hit = null;
+      lines.forEach(function (l) {
+        if (Math.abs(l.price - price) < 0.005) hit = l;
+      });
+      if (hit) {
+        hit.kinds.push(kind);
+        hit.label = hit.label.replace(/ [\d.,]+( \(close\))?( ✓| ✕)?$/,
+          '') + ' + ' + label;
+        hit.color = '#f5c451';
+      } else {
+        lines.push({ kinds: [kind], price: price, label: label,
+          color: color });
+      }
+    }
+    var plan = a.plan;
+    if (plan && plan.main && plan.direction) {
+      var st = plan.status ? plan.status.state : 'pending';
+      add('main-tp', plan.main.target,
+        'TP plan ' + fmt(plan.main.target) +
+          (st === 'target' || st === 'both' ? ' ✓' : ''), '#2ebd85');
+      if (plan.alt) {
+        var inv = isNum(plan.alt.markerInvalidation)
+          ? plan.alt.markerInvalidation : plan.alt.invalidation;
+        add('main-sl', inv,
+          'SL invalidasi ' + fmt(inv) + ' (close)' +
+            (st === 'invalidated' || st === 'both' ? ' ✕' : ''), '#e5484d');
+      }
+    }
+    var fp = a.filteredPlan;
+    if (fp && fp.eligible && fp.points &&
+        (fp.status === 'menunggu-konfirmasi' ||
+         fp.status === 'sinyal-aktif' ||
+         fp.status === 'selesai-target' || fp.status === 'target-tercapai' ||
+         fp.status === 'selesai-stop' || fp.status === 'batal' ||
+         fp.status === 'selesai-ambigu' || fp.status === 'batal-ambigu')) {
+      var fst = fp.touchStatus ? fp.touchStatus.state : 'pending';
+      add('filtered-tp', fp.target,
+        'TP terfilter ' + fmt(fp.target) +
+          (fst === 'target' || fst === 'both' ? ' ✓' : ''), '#f5c451');
+      add('filtered-sl', fp.invalidation,
+        'SL terfilter ' + fmt(fp.invalidation) +
+          (fst === 'invalidated' || fst === 'both' ? ' ✕' : ''), '#f5c451');
+      if (fp.status === 'sinyal-aktif' && isNum(fp.entry)) {
+        add('filtered-entry', fp.entry,
+          'ENTRY ' + fmt(fp.entry), '#e9faff');
+      }
+    }
+    return lines;
+  }
+
   /* Perbarui penanda status pada analisa yang sudah ada dari candle
      terbaru (termasuk candle berjalan) TANPA menghitung ulang
      analisa. Dipanggil analyze() saat analisa dibuat dan UI saat
@@ -2530,7 +2700,7 @@
     }
     if (a.deep && a.deep.sections) {
       a.deep.sections.forEach(function (sc) {
-        if (sc.kind === 'plan' && a.plan && sc.items.length) {
+        if ((sc.kind === 'plan' || sc.kind === 'scen') && a.plan && sc.items.length) {
           sc.items[0] = a.plan.sentence;
         }
         if (sc.kind === 'filtered' && fp) sc.items[0] = fp.sentence;
@@ -2546,9 +2716,10 @@
      Candle close berikutnya TIDAK menghitung ulang plan, hanya
      memperbarui penanda status (tercapai/batal/jarak/konfirmasi
      plan terfilter) terhadap plan terkunci, dilacak sejak bar
-     awal. Kunci lepas bila target atau invalidasi rencana utama
-     kena, timeout 96 bar sejak bar awal, atau user klik Analisa
-     AI lagi (mencari plan aktif terbaru dari awal terbentuknya). */
+     awal. Kunci lepas HANYA bila target kena, close menembus
+     invalidasi, atau timeout 96 bar sejak bar awal (v23 pakem:
+     klik Analisa AI lagi TIDAK mengganti plan yang belum selesai,
+     hanya menganimasi ulang plan yang sama). */
   var PLAN_LOCK_TIMEOUT_BARS = 96;
   function cloneJson(o) {
     try { return JSON.parse(JSON.stringify(o)); } catch (e) { return null; }
@@ -2752,7 +2923,7 @@
       var st = planTouchStatus(active.direction, active.target,
         active.invalidation, [closed[i]], tf,
         closed[i].t + (TF_DURATION_MINUTES[tf] || 0) * 60000,
-        null, closed[i].c);
+        null, closed[i].c, true);
       if (st.state !== 'pending' || age >= PLAN_LOCK_TIMEOUT_BARS) {
         active.finished = true;
         active.finishReason = st.state !== 'pending' ? st.state : 'timeout';
@@ -2760,8 +2931,9 @@
         active.hitT = st.state !== 'pending' ? closed[i].t : null;
         lastFinished = active;
         active = null;
-        if (i === lastI) break;
-        // Episode berikutnya terbentuk di close bar selesainya ini.
+        // Episode berikutnya terbentuk di close bar selesainya ini,
+        // termasuk bila bar selesainya adalah bar terakhir: jangan
+        // mengembalikan episode selesai sebagai plan aktif.
         i--;
         continue;
       }
@@ -3406,6 +3578,531 @@
       synthesis: { support: support, oppose: oppose, items: syn } };
   }
 
+  /* ===== v25: laporan analisa profesional (tampilan Claude v14) =====
+     Porting augmentDeepReport + ledger/grade + tabel top-down + peta
+     level + konteks pasar dari zip Claude, disesuaikan struktur v24.
+     MURNI DESKRIPTIF: hanya menyusun ulang/menambah section laporan
+     (deep.sections + deep.report). Tidak mengubah plan pakem, plan
+     terfilter, sinyal zona/entri, paper, maupun statistik — tes
+     membuktikan invarian itu. Grade = kualitas/keselarasan setup,
+     bukan probabilitas menang, bukan edge. Tanpa fetch/route baru:
+     tabel TF hanya memakai candle TF besar yang sudah diambil
+     (hemat request/D1 v21/v22), berita hanya bila kalender sudah
+     disediakan pemanggil. */
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function wibClock(ms) {
+    var w = new Date(ms + 7 * 3600000);
+    return pad2(w.getUTCHours()) + ':' + pad2(w.getUTCMinutes()) + ' WIB';
+  }
+
+  /* Sesi pasar dari waktu UTC (jam musim dingin; bergeser ±1 jam saat DST). */
+  function marketSession(ms) {
+    var d = new Date(ms), h = d.getUTCHours() + d.getUTCMinutes() / 60, dow = d.getUTCDay();
+    var out = { wib: wibClock(ms), name: '', note: '', level: 'normal' };
+    var closed = dow === 6 || (dow === 0 && h < 22) || (dow === 5 && h >= 22);
+    if (closed) {
+      out.name = 'Pasar tutup (akhir pekan)'; out.level = 'tutup';
+      out.note = 'bacaan memakai candle terakhir sebelum tutup; rawan gap saat dibuka.';
+    } else if (dow === 5 && h >= 19) {
+      out.name = 'Menjelang tutup pekan'; out.level = 'sepi';
+      out.note = 'likuiditas menipis dan ada risiko gap — entri baru jarang layak.';
+    } else if (h < 7) {
+      out.name = 'Sesi Asia'; out.level = 'normal';
+      out.note = 'likuiditas emas cenderung tipis dan range sempit; tepi range rawan sapuan palsu.';
+    } else if (h < 12) {
+      out.name = 'Sesi London'; out.level = 'ramai';
+      out.note = 'arah harian sering terbentuk; sapuan likuiditas range Asia umum terjadi.';
+    } else if (h < 16) {
+      out.name = 'Overlap London–New York'; out.level = 'ramai';
+      out.note = 'likuiditas dan volatilitas tertinggi; rilis berita AS biasanya jatuh di sini.';
+    } else if (h < 21) {
+      out.name = 'Sesi New York'; out.level = 'normal';
+      out.note = 'sesudah overlap momentum sering melemah menjelang tutup.';
+    } else {
+      out.name = 'Rollover / sepi'; out.level = 'sepi';
+      out.note = 'spread melebar dan likuiditas tipis — hindari entri baru.';
+    }
+    return out;
+  }
+
+  /* Format kalender yang sama dengan index.html (biquote.io). */
+  function parseCalendarEvents(json) {
+    var arr = Array.isArray(json) ? json : ((json && (json.data || json.events || json.items)) || []);
+    var out = [];
+    arr.forEach(function (e) {
+      if (!e) return;
+      var t = new Date(e.time || e.date || e.datetime).getTime();
+      if (!isFinite(t)) return;
+      out.push({ t: t, name: String(e.name || e.title || 'Economic event'),
+        currency: String(e.currency || e.countryCode || ''),
+        importance: String(e.importance || '').toLowerCase() });
+    });
+    return out;
+  }
+
+  function humanMinutes(m) {
+    m = Math.abs(Math.round(m));
+    return m < 90 ? m + ' menit' : (m / 60).toFixed(1).replace('.', ',') + ' jam';
+  }
+
+  /* Berita high-impact terdekat vs waktu referensi (live). */
+  function newsContext(events, refMs) {
+    if (!events || !isNum(refMs)) {
+      return { available: false, risk: null, nearest: null,
+        items: ['Kalender berita belum tersedia atau data bukan live — berita tidak ikut dinilai.'] };
+    }
+    var win = events.filter(function (e) {
+      return !/low|medium|rendah|sedang/.test(e.importance) &&
+        e.t >= refMs - 30 * 60000 && e.t <= refMs + 24 * 3600000;
+    }).sort(function (x, y) { return x.t - y.t; });
+    if (!win.length) {
+      return { available: true, risk: null, nearest: null,
+        items: ['Tidak ada berita high-impact dalam 24 jam ke depan di kalender.'] };
+    }
+    function relevant(e) {
+      return e.currency === 'USD' || /fed|fomc|powell|nfp|payroll|cpi|pce|gdp|jobless|interest rate/i.test(e.name);
+    }
+    var rel = win.filter(relevant);
+    var nearest = (rel.length ? rel : win)[0];
+    var mins = (nearest.t - refMs) / 60000;
+    var risk = Math.abs(mins) <= 30 ? 'tinggi' : mins <= 120 ? 'waspada' : 'info';
+    var items = win.slice(0, 3).map(function (e) {
+      var m = (e.t - refMs) / 60000;
+      return (e.currency ? e.currency + ' • ' : '') + e.name + ' — ' +
+        (m >= 0 ? 'dalam ' + humanMinutes(m) : 'rilis ' + humanMinutes(m) + ' lalu') +
+        ' (' + wibClock(e.t) + ')' + (relevant(e) ? ' [relevan emas]' : '');
+    });
+    if (risk === 'tinggi') {
+      items.push(mins >= 0
+        ? 'TUNGGU: rilis < 30 menit — spread dan volatilitas bisa melonjak, jangan buka plan baru sebelum rilis lewat.'
+        : 'Baru rilis (< 30 menit): volatilitas biasanya masih tinggi, tunggu candle stabil.');
+    } else if (risk === 'waspada') {
+      items.push('Waspada: rilis < 2 jam — plan baru berisiko tersapu volatilitas rilis.');
+    }
+    return { available: true, risk: risk, nearest: nearest, items: items };
+  }
+
+  /* Peta level: semua level (likuiditas, S/R, range swing, EMA, FVG/OB,
+     invalidasi Elliott) digabung bila berdekatan (<=0,3xATR) sehingga
+     jumlah tag = konfluensi. 3 terdekat di atas dan di bawah harga. */
+  function buildLevelMap(a, liq, pd) {
+    var atrV = a.atr, price = a.price, c = [];
+    function add(p, tag) { if (isNum(p)) c.push({ price: p, tag: tag }); }
+    [liq.above, liq.below, liq.equalHigh, liq.equalLow].forEach(function (l) {
+      if (l) add(l.price, l.kind + (l.count > 1 ? ' (' + l.count + '×)' : ''));
+    });
+    var srAll = (a.sr && a.sr.all) || [];
+    srAll.forEach(function (lv) {
+      if (lv.touches >= 2) add(lv.price, (lv.price > price ? 'resistance ' : 'support ') + lv.touches + '× sentuh');
+    });
+    if (pd) {
+      add(pd.top, 'high range swing'); add(pd.bottom, 'low range swing');
+      add((pd.top + pd.bottom) / 2, 'equilibrium range 50%');
+    }
+    add(a.ema20Val, 'EMA20'); add(a.ema50Val, 'EMA50');
+    var smc = a.smc || {};
+    if (smc.fvg && smc.fvg.bullish) add((smc.fvg.bullish.bottom + smc.fvg.bullish.top) / 2, 'FVG bullish');
+    if (smc.fvg && smc.fvg.bearish) add((smc.fvg.bearish.bottom + smc.fvg.bearish.top) / 2, 'FVG bearish');
+    if (smc.orderBlock) add((smc.orderBlock.bottom + smc.orderBlock.top) / 2, 'Order Block ' + smc.orderBlock.type);
+    var el = a.elliott;
+    if (el && el.status !== 'none' && isNum(el.invalidation) && !elliottBreached(el, price)) {
+      add(el.invalidation, 'invalidasi Elliott');
+    }
+    c.sort(function (x, y) { return x.price - y.price; });
+    var merged = [], tol = 0.3 * atrV;
+    c.forEach(function (x) {
+      var last = merged[merged.length - 1];
+      if (last && Math.abs(x.price - last.anchor) <= tol) {
+        if (last.tags.indexOf(x.tag) < 0) last.tags.push(x.tag);
+        last.sum += x.price; last.n++;
+        last.price = last.sum / last.n;
+      } else merged.push({ anchor: x.price, price: x.price, sum: x.price, n: 1, tags: [x.tag] });
+    });
+    function view(l) {
+      var d = l.price - price;
+      return { price: l.price, dist: d, distAtr: Math.abs(d) / atrV, tags: l.tags,
+        strength: l.tags.length >= 3 ? 'kuat' : l.tags.length === 2 ? 'sedang' : 'tunggal' };
+    }
+    var above = merged.filter(function (l) { return l.price > price + 0.05 * atrV; })
+      .sort(function (x, y) { return x.price - y.price; }).slice(0, 3).map(view);
+    var below = merged.filter(function (l) { return l.price < price - 0.05 * atrV; })
+      .sort(function (x, y) { return y.price - x.price; }).slice(0, 3).map(view);
+    return { above: above, below: below };
+  }
+
+  /* Invalidasi realistis: swing berlawanan terdekat yang jaraknya >=0,75xATR
+     (swing yang lebih dekat = noise). Tanpa swing layak: 1xATR. */
+  function realisticInvalidation(a, dir) {
+    var buy = dir === 'BUY', atrV = a.atr, price = a.price;
+    var against = (a.swings || []).filter(function (s) {
+      return s.type === (buy ? 'L' : 'H') && (buy ? s.price < price : s.price > price);
+    }).sort(function (x, y) { return Math.abs(price - x.price) - Math.abs(price - y.price); });
+    var nearest = against[0] || null;
+    var nearDist = nearest ? Math.abs(price - nearest.price) : null;
+    var used = null, kind = 'swing', k;
+    for (k = 0; k < against.length; k++) {
+      if (Math.abs(price - against[k].price) >= 0.75 * atrV) { used = against[k].price; break; }
+    }
+    if (used == null) { used = price + (buy ? -1 : 1) * atrV; kind = 'atr'; }
+    return { nearest: nearest, nearDist: nearDist,
+      nearTight: !!(nearest && nearDist < 0.5 * atrV),
+      used: used, kind: kind, usedDist: Math.abs(price - used) };
+  }
+
+  function readingOfAnalysis(a) {
+    var sb = a.structure && a.structure.bias;
+    var bias = sb && sb !== 'Netral' ? sb
+      : a.trend === 'naik' ? 'Bullish' : a.trend === 'turun' ? 'Bearish' : 'Netral';
+    return { bias: bias, trend: a.trend };
+  }
+
+  /* Tabel top-down: TF terbesar -> TF aktif. */
+  function buildTopDown(a, higherCandles, dir, now) {
+    var want = dir === 'BUY' ? 'Bullish' : dir === 'SELL' ? 'Bearish' : null;
+    function rel(bias) { return !want || bias === 'Netral' ? 'netral' : bias === want ? 'selaras' : 'berlawanan'; }
+    var order = (DEEP_TFS[a.tf] || []).slice().reverse(); // v25: hanya TF yang sudah diambil (hemat request/D1), tanpa fetch TF tambahan
+    var parents = DEEP_TFS[a.tf] || [];
+    var rows = [], missing = [], extra = { n: 0, aligned: 0, opposed: 0 };
+    order.forEach(function (tf) {
+      var r = higherTfReading(tf, closedCandles(higherCandles && higherCandles[tf], tf, now));
+      if (!r) { missing.push(tf); rows.push([tf, 'tidak tersedia', '—', '—']); return; }
+      var al = rel(r.bias);
+      rows.push([tf, r.bias + ' (' + r.structure.label + ')', r.trend, want ? al : '—']);
+      if (parents.indexOf(tf) < 0) {
+        extra.n++; if (al === 'selaras') extra.aligned++; if (al === 'berlawanan') extra.opposed++;
+      }
+    });
+    var own = readingOfAnalysis(a);
+    rows.push([a.tf + ' (aktif)', own.bias + ' (' + (a.structure && a.structure.label || '-') + ')',
+      own.trend, want ? rel(own.bias) : '—']);
+    return { rows: rows, missing: missing, extra: extra };
+  }
+
+  /* Ledger faktor -> grade. Bobot heuristik buatan (BELUM di-backtest):
+     grade = seberapa selaras faktor-faktor bacaan, bukan peluang menang. */
+  function buildLedger(f) {
+    var a = f.a, buy = f.buy, want = f.want, L = [];
+    function add(key, w, label, fix, brk) { if (w) L.push({ key: key, w: w, label: label, fix: fix || '', brk: brk || '' }); }
+    var sb = a.structure && a.structure.bias;
+    if (sb === want) add('struktur', 2, 'Struktur swing searah (' + a.structure.label + ')', '',
+      'struktur patah (CHoCH berlawanan / close ' + (buy ? 'di bawah' : 'di atas') + ' swing penentu)');
+    else if (sb && sb !== 'Netral') add('struktur', -2, 'Struktur swing BERLAWANAN arah bacaan (' + a.structure.label + ')',
+      'muncul BOS searah ' + f.dir + ' yang mengubah struktur');
+    if ((buy && a.trend === 'naik') || (!buy && a.trend === 'turun')) add('ema', 1, 'Tren EMA searah', '',
+      'EMA20 menyeberang EMA50 berlawanan dan bertahan');
+    else if (a.trend !== 'sideways') add('ema', -1, 'Tren EMA berlawanan arah bacaan', 'EMA20 kembali searah EMA50');
+    var al = f.ctx && f.ctx.alignment;
+    if (al === 'selaras') add('tf', 2, 'Timeframe besar selaras', '', 'TF besar berbalik berlawanan');
+    else if (al === 'campuran') add('tf', -1, 'Timeframe besar campur aduk', 'TF besar kompak searah ' + f.dir);
+    else if (al === 'berlawanan') add('tf', -2, 'Timeframe besar BERLAWANAN (melawan arus besar)', 'TF di atas berbalik searah ' + f.dir);
+    var ex = f.topdown && f.topdown.extra;
+    if (ex && ex.n >= 1 && ex.opposed === ex.n) add('tfx', -1, 'TF yang lebih besar lagi juga berlawanan', 'TF puncak berbalik searah');
+    else if (ex && ex.n >= 1 && ex.aligned === ex.n) add('tfx', 1, 'TF yang lebih besar lagi juga selaras', '', 'TF puncak berbalik berlawanan');
+    var brk = f.brk;
+    if (brk) {
+      if ((brk.type === 'bull') === buy) add('brk', 1, 'Break struktur terakhir searah (' + brk.kind + ')', '', 'break berlawanan (CHoCH) baru');
+      else add('brk', -1, 'Break struktur terakhir berlawanan (' + brk.kind + ')', 'break searah baru (BOS ' + f.dir + ')');
+    }
+    var pd = f.pd;
+    if (pd) {
+      if ((buy && pd.label === 'discount') || (!buy && pd.label === 'premium')) add('pd', 1, 'Harga di area ' + pd.label + ' (sisi murah untuk ' + f.dir + ')', '', 'harga naik/turun ke sisi mahal range');
+      else if ((buy && pd.label === 'premium') || (!buy && pd.label === 'discount')) {
+        add('pd', -1, 'Harga di area ' + pd.label + ' ' + Math.round(pd.pos * 100) + '% range — ' + (buy ? 'membeli di sisi mahal' : 'menjual di sisi murah'),
+          f.pullbackLevel ? 'harga koreksi ke ' + fmt(f.pullbackLevel.price) + ' (' + f.pullbackLevel.tags.join(' + ') + ') lalu bertahan'
+            : 'harga koreksi ke equilibrium range ' + fmt((pd.top + pd.bottom) / 2) + ' atau ' + (buy ? 'discount' : 'premium'));
+      }
+    }
+    var mc = a.macd;
+    if (mc && mc.bias === want) add('macd', 1, 'MACD searah', '', 'MACD berbalik berlawanan');
+    else if (mc && mc.bias && mc.bias !== 'Netral') add('macd', -1, 'MACD berlawanan arah bacaan', 'MACD berbalik searah');
+    var el = a.elliott;
+    if (el && el.status !== 'none' && !elliottBreached(el, a.price)) {
+      if (el.phase === 'complete') add('elliott', -1, 'Impuls Elliott selesai — fase sesudahnya biasanya koreksi', 'impuls melanjutkan (invalidasi hitungan tersentuh)');
+      else if (el.phase === 'wave3' && el.direction === want) add('elliott', 1, 'Elliott: wave 3 searah berjalan', '', 'close ' + elliottInvalidSide(el) + ' ' + fmt(el.invalidation));
+      else if (el.phase !== 'abc' && el.direction !== want) add('elliott', -1, 'Hitungan Elliott ' + el.direction + ' berlawanan arah bacaan', 'hitungan baru searah');
+    }
+    var dv = a.divergence;
+    if (dv && ((buy && dv.type === 'bearish') || (!buy && dv.type === 'bullish'))) {
+      add('div', -1, 'Divergensi RSI berlawanan arah (' + dv.label + ')', 'divergensi gugur: harga dan RSI sama-sama membuat ' + (buy ? 'higher high' : 'lower low'));
+    }
+    if (a.rsi != null && ((buy && a.rsi >= 70) || (!buy && a.rsi <= 30))) {
+      add('rsi', -1, 'RSI14 ' + fmt(a.rsi, 1) + ' jenuh searah ' + f.dir, 'RSI mendingin ke 35–60 tanpa merusak struktur');
+    }
+    var ahead = f.liqAhead, behind = f.liqBehind, atrV = a.atr;
+    if (ahead) {
+      var dA = Math.abs(ahead.price - a.price) / atrV;
+      if (dA >= 1.5) add('ruang', 1, 'Ruang ke likuiditas depan ' + fmt(ahead.price) + ' = ' + dA.toFixed(1) + '× ATR', '', 'harga tertahan di bawah/di atas ' + fmt(ahead.price));
+      else if (dA < 0.75) add('ruang', -1, 'Likuiditas depan ' + fmt(ahead.price) + ' hanya ' + dA.toFixed(1) + '× ATR — ruang sempit, rawan rejection',
+        'level ' + fmt(ahead.price) + ' tersapu dan close bertahan');
+    }
+    var sameAsNear = !!(f.inval && f.inval.nearTight && behind &&
+      Math.abs(behind.price - f.inval.nearest.price) < 0.15 * atrV);
+    if (behind && Math.abs(a.price - behind.price) / atrV <= 0.3 && !sameAsNear) {
+      add('magnet', -1, 'Likuiditas lawan (' + behind.kind + ' ' + fmt(behind.price) + ') hanya ' +
+        (Math.abs(a.price - behind.price) / atrV).toFixed(1) + '× ATR di belakang — magnet sapuan',
+        'level ' + fmt(behind.price) + ' tersapu lebih dulu lalu harga kembali');
+    }
+    if (f.inval && f.inval.nearTight) {
+      add('inval', -1, 'Swing/likuiditas terdekat di belakang ' + fmt(f.inval.nearest.price) + ' cuma ' + (f.inval.nearDist / atrV).toFixed(1) +
+        '× ATR — di dalam noise: bukan level batal, sekaligus magnet sapuan',
+        'terbentuk swing penopang baru yang lebih jauh dari noise (>= 0,75× ATR) atau level itu tersapu lalu harga kembali');
+    }
+    if (f.rr != null) {
+      if (f.rr >= 1.5) add('rr', 1, 'R:R skenario ≈ ' + f.rr.toFixed(1) + ' (invalidasi realistis)', '', 'harga mendekati target sebelum konfirmasi');
+      else if (f.rr < 0.8) add('rr', -2, 'R:R skenario ≈ ' + f.rr.toFixed(1) + ' (< 0,8) — reward jauh lebih kecil dari risiko struktural', 'harga mendekati area dukung sehingga risiko mengecil');
+      else if (f.rr < 1) add('rr', -1, 'R:R skenario ≈ ' + f.rr.toFixed(1) + ' (< 1) — tidak menarik secara struktur', 'harga mendekati area dukung sehingga risiko mengecil');
+    }
+    var sw = a.smc && a.smc.sweep, lastI = a.candles.length - 1;
+    if (sw && lastI - sw.i <= 12) {
+      if (sw.bias === want) add('sweep', 1, 'Liquidity sweep searah (' + sw.type + ' ' + fmt(sw.level) + ')', '', 'sweep berlawanan baru');
+      else add('sweep', -1, 'Liquidity sweep berlawanan arah (' + sw.type + ' ' + fmt(sw.level) + ')', 'sweep searah baru');
+    }
+    var conf = (a.candlePatterns || []).filter(function (cp) {
+      return cp.bias === want && lastI - cp.i <= 2 && /Engulfing|Pin Bar/.test(cp.name);
+    })[0];
+    if (conf) add('candle', 1, 'Candle konfirmasi searah (' + conf.name + ')', '', 'candle berlawanan menelan candle konfirmasi');
+    if (a.volatility && a.volatility.regime === 'tinggi') add('vol', -1, 'Volatilitas tinggi (ATR di atas normal)', 'volatilitas kembali normal');
+    var ss = f.session;
+    if (ss && (ss.level === 'sepi' || ss.level === 'tutup')) add('sesi', -1, 'Sesi: ' + ss.name + ' — ' + ss.note, 'masuk sesi London/overlap');
+    var nw = f.news;
+    if (nw && nw.risk === 'tinggi') add('news', -2, 'Berita high-impact dalam jendela ±30 menit', 'rilis lewat dan volatilitas mereda');
+    else if (nw && nw.risk === 'waspada') add('news', -1, 'Berita high-impact < 2 jam lagi', 'rilis lewat dan volatilitas mereda');
+    return L;
+  }
+
+  var LEDGER_NAMES = { struktur: 'struktur swing', ema: 'tren EMA', tf: 'TF besar', tfx: 'TF puncak', brk: 'break struktur',
+    pd: 'premium/discount', macd: 'MACD', elliott: 'Elliott', div: 'divergensi RSI', rsi: 'RSI jenuh', ruang: 'ruang ke likuiditas',
+    magnet: 'magnet likuiditas', inval: 'invalidasi di dalam noise', rr: 'R:R', sweep: 'sweep', candle: 'candle konfirmasi',
+    vol: 'volatilitas', sesi: 'sesi', news: 'berita' };
+  function gradeFromLedger(L) {
+    var pos = 0, neg = 0, hard = [];
+    L.forEach(function (x) {
+      if (x.w > 0) pos += x.w; else neg += -x.w;
+      // Penentang keras (membatasi grade maksimum C): melawan struktur,
+      // melawan TF besar, atau berita high-impact di jendela ±30 menit.
+      if (x.w <= -2 && (x.key === 'struktur' || x.key === 'tf' || x.key === 'news')) hard.push(x.key);
+    });
+    var net = pos - neg;
+    var grade = net >= 5 && neg <= 3 && !hard.length ? 'A' : net >= 2 && !hard.length ? 'B' : 'C';
+    var capped = hard.length && net >= 2;
+    return { grade: grade, net: net, pos: pos, neg: neg, hard: hard, capped: !!capped };
+  }
+
+  function augmentDeepReport(a, opts) {
+    var d = a.deep;
+    if (!d) return;
+    opts = opts || {};
+    var sig = a.zonaSignal || {}, dir = sig.waitedDirection;
+    var buy = dir === 'BUY', want = buy ? 'Bullish' : 'Bearish';
+    var liq = d.liquidity, pd = d.premiumDiscount, atrV = a.atr, price = a.price;
+    var lastT = a.candles[a.candles.length - 1].t;
+    var tfMs = (TF_DURATION_MINUTES[a.tf] || 60) * 60000;
+    var now = isNum(opts.now) ? opts.now
+      : isNum(opts.nowMs) ? opts.nowMs : Date.now();
+    var lastCloseT = isNum(a.lastClosedCloseT) ? a.lastClosedCloseT : lastT + tfMs;
+    var live = Math.abs(now - lastCloseT) <= 2 * tfMs + 30 * 60000;
+    // Sesi dibaca pada waktu candle close acuan (snapshot pakem tidak
+    // berubah mengikuti jam klik/refresh berikutnya).
+    var refMs = lastCloseT;
+    var session = marketSession(refMs);
+    // Berita hanya bila pemanggil sudah punya kalendernya; v25 TIDAK
+    // menambah fetch kalender/route baru (hemat request). Tanpa
+    // kalender, berita tidak dinilai dan tidak diklaim.
+    var news = (live && Array.isArray(opts.calendarEvents))
+      ? newsContext(opts.calendarEvents, now)
+      : { available: false, risk: null, nearest: null, items: [] };
+    var topdown = buildTopDown(a, opts.higherCandles, dir, now);
+    var levels = buildLevelMap(a, liq, pd);
+    var sections = d.sections;
+    function find(kind) { for (var k = 0; k < sections.length; k++) if (sections[k].kind === kind) return k; return -1; }
+    function put(kind, title, items, extra) {
+      var sec = { kind: kind, title: title, items: items.filter(Boolean) };
+      if (extra) Object.keys(extra).forEach(function (k2) { sec[k2] = extra[k2]; });
+      return sec;
+    }
+    var audit = [];
+    if (a.elliott && a.elliott.status !== 'none' && elliottBreached(a.elliott, price)) {
+      audit.push('Hitungan Elliott gugur: close sudah ' + elliottInvalidSide(a.elliott) + ' invalidasinya ' +
+        fmt(a.elliott.invalidation) + ' — tidak dipakai dan tidak digambar.');
+    }
+
+    // ---------- tanpa arah: tidak digrade, tetap beri konteks ----------
+    var report = { dir: dir || null, grade: null, session: session, news: news, topdown: topdown,
+      levels: levels, audit: audit, ledger: [], inval: null, rr: null };
+    var newSecs = {};
+    {
+      newSecs.topdown = put('topdown', 'Top-down per timeframe',
+        topdown.missing.length ? ['Data ' + topdown.missing.join(', ') + ' tidak tersedia — baris itu tidak ikut dibaca.'] : [],
+        { table: { header: ['TF', 'Struktur', 'Tren EMA', dir ? 'Terhadap ' + dir : 'Arah'], rows: topdown.rows } });
+      var lv = [];
+      function lvLine(l, sideLabel) {
+        return sideLabel + ' ' + fmt(l.price) + ' (' + (l.dist >= 0 ? '+' : '−') + fmt(Math.abs(l.dist)) +
+          ' = ' + l.distAtr.toFixed(1) + '× ATR) — ' + l.tags.join(' + ') +
+          (l.tags.length >= 2 ? '  ⟵ konfluensi ' + l.strength : '');
+      }
+      levels.above.slice().reverse().forEach(function (l, k2, arr) { lv.push(lvLine(l, 'Atas')); });
+      lv.push('▶ Harga sekarang ' + fmt(price) + ' (ATR14 ' + fmt(atrV) + ')');
+      levels.below.forEach(function (l) { lv.push(lvLine(l, 'Bawah')); });
+      newSecs.levels = put('levels', 'Peta level (konfluensi, 3 atas / 3 bawah)', lv);
+      var mk = ['Sesi saat candle close acuan: ' + session.name + ' (' + session.wib + ') — ' + session.note];
+      if (a.volatility) mk.push('Volatilitas: rezim ' + a.volatility.regime + ' (ATR14 ' + fmt(atrV) + ').');
+      news.items.forEach(function (t) {
+        mk.push(/^(TUNGGU|Waspada|Baru rilis)/.test(t) ? t : 'Berita: ' + t);
+      });
+      newSecs.market = put('market', 'Konteks pasar', mk);
+    }
+    if (!dir) {
+      var auditSec0 = audit.length ? put('audit', 'Catatan konsistensi', audit) : null;
+      var ix = find('ctx');
+      var rest = [newSecs.topdown, newSecs.levels, newSecs.market, auditSec0].filter(Boolean);
+      // ganti ctx lama dengan tabel top-down; section v24 lain
+      // (rezim/momentum/struktur/sesi/sintesis) tetap dipertahankan.
+      if (ix >= 0) sections.splice.apply(sections, [ix, 1].concat(rest));
+      else sections.push.apply(sections, rest);
+      d.report = report;
+      return;
+    }
+
+    // ---------- ada arah: ledger, invalidasi, R:R, grade ----------
+    var inval = realisticInvalidation(a, dir);
+    var liqAhead = buy ? liq.above : liq.below, liqBehind = buy ? liq.below : liq.above;
+    var pullbackLevel = (buy ? levels.below : levels.above).filter(function (l) { return l.distAtr <= 3; })
+      .sort(function (x, y) { return y.tags.length - x.tags.length || x.distAtr - y.distAtr; })[0] || null;
+    var targetPrice = liqAhead ? liqAhead.price : price + (buy ? 1 : -1) * 1.5 * atrV;
+    var reward = Math.abs(targetPrice - price);
+    var rr = inval.usedDist > 0 ? reward / inval.usedDist : null;
+    var ledger = buildLedger({ a: a, buy: buy, want: want, dir: dir, ctx: d.context, pd: pd, brk: d.lastBreak,
+      liqAhead: liqAhead, liqBehind: liqBehind, inval: inval, rr: rr, session: session, news: news, topdown: topdown,
+      pullbackLevel: pullbackLevel });
+    var g = gradeFromLedger(ledger);
+    report.grade = g.grade; report.gradeInfo = g; report.ledger = ledger; report.inval = inval; report.rr = rr;
+    report.target = { price: targetPrice, kind: liqAhead ? liqAhead.kind : 'proyeksi 1,5× ATR' };
+
+    var supports = ledger.filter(function (x) { return x.w > 0; }).sort(function (x, y) { return y.w - x.w; });
+    var opposes = ledger.filter(function (x) { return x.w < 0; }).sort(function (x, y) { return x.w - y.w; });
+    function tag(w) { return '[' + (w > 0 ? '+' : '−') + Math.abs(w) + ']'; }
+
+    // -- Ringkasan + grade (ringkas: 4 baris pendek; detail ada di "Detail faktor")
+    function shortOf(x) {
+      var pos = x.w > 0;
+      var M = {
+        struktur: ['struktur searah', 'struktur berlawanan'],
+        ema: ['EMA searah', 'EMA berlawanan'],
+        tf: ['TF besar selaras', 'TF besar berlawanan / campur'],
+        tfx: ['TF puncak selaras', 'TF puncak berlawanan'],
+        brk: ['break struktur searah', 'break struktur berlawanan'],
+        pd: ['harga di sisi murah', pd ? (pd.label + ' ' + Math.round(pd.pos * 100) + '% (sisi mahal)') : 'sisi mahal range'],
+        macd: ['MACD searah', 'MACD berlawanan'],
+        elliott: ['Elliott searah', 'Elliott: impuls selesai / berlawanan'],
+        div: ['', 'divergensi RSI berlawanan'],
+        rsi: ['', 'RSI jenuh'],
+        ruang: ['ruang ke target lega', 'ruang ke target sempit'],
+        magnet: ['', 'likuiditas lawan dekat'],
+        inval: ['', 'invalidasi mepet (noise)'],
+        rr: ['R:R bagus', 'R:R ' + (rr != null ? rr.toFixed(1) : 'kecil')],
+        sweep: ['sweep searah', 'sweep berlawanan'],
+        candle: ['candle konfirmasi', ''],
+        vol: ['', 'volatilitas tinggi'],
+        sesi: ['', 'sesi sepi'],
+        news: ['', 'berita dekat']
+      };
+      return (M[x.key] && M[x.key][pos ? 0 : 1]) || x.label;
+    }
+    var gradeLine = { A: 'faktor sangat selaras.', B: 'cukup selaras, pantau penentangnya.',
+      C: 'faktor belum cukup selaras — tunggu konfirmasi/pullback, jangan dikejar.' }[g.grade];
+    var concl = [dir + ' • Grade ' + g.grade + ': ' + gradeLine];
+    if (g.capped) concl.push('Dibatasi maks C karena ada penentang keras (struktur / TF besar / berita).');
+    if (supports.length) concl.push('Mendukung: ' + supports.slice(0, 3).map(shortOf).join(', ') +
+      (supports.length > 3 ? ' (+' + (supports.length - 3) + ' lagi)' : '') + '.');
+    if (opposes.length) concl.push('Menentang: ' + opposes.slice(0, 3).map(shortOf).join(', ') +
+      (opposes.length > 3 ? ' (+' + (opposes.length - 3) + ' lagi)' : '') + '.');
+    concl.push('Batal bila close ' + (buy ? 'di bawah ' : 'di atas ') + fmt(inval.used) + ' (invalidasi realistis bacaan).');
+    if (a.plan && a.plan.main) {
+      concl.push('Plan pakem tetap yang terkunci sejak terbentuk: target ' +
+        fmt(a.plan.main.target) + (a.plan.alt
+          ? ', batal bila close ' + (buy ? 'di bawah ' : 'di atas ') +
+            fmt(isNum(a.plan.alt.markerInvalidation) ? a.plan.alt.markerInvalidation : a.plan.alt.invalidation)
+          : '') + ' — tidak ganti sebelum target tercapai atau invalid; laporan ini tidak menggantinya.');
+    }
+    concl.push('Grade = kualitas/keselarasan setup, BUKAN probabilitas menang dan bukan edge (belum di-backtest).');
+    var summary = put('summary', 'Ringkasan', concl, { badge: { text: 'GRADE ' + g.grade + ' • kualitas setup', tone: g.grade.toLowerCase() } });
+
+    // -- Skenario if/then
+    var sc = [];
+    var stretched = pd && ((buy && pd.label === 'premium') || (!buy && pd.label === 'discount'));
+    var invTxt = fmt(inval.used) + ' (' + (inval.kind === 'swing' ? 'swing struktural' : '1× ATR, tidak ada swing cukup jauh') +
+      ', ' + (inval.usedDist / atrV).toFixed(1) + '× ATR dari harga)';
+    // Baris pertama = kalimat plan pakem v24 (status tercapai/batal
+    // diperbarui refreshPlanStatuses); bukan entry baru dari laporan.
+    sc.push(a.plan && a.plan.sentence ? a.plan.sentence
+      : 'Plan pakem: arah ' + dir + ' menuju ' + fmt(targetPrice) + ' (' + report.target.kind + ').');
+    sc.push('Bacaan skenario (deskriptif, bukan sinyal entri): harga acuan candle close ' + fmt(price) +
+      ' • invalidasi realistis ' + fmt(inval.used) + ' • target bacaan ' + fmt(targetPrice) +
+      ' (' + report.target.kind + ')' + (rr != null ? ' • R:R bacaan ≈ ' + rr.toFixed(1) : '') + '.');
+    if (stretched && pullbackLevel) {
+      sc.push('JIKA harga ' + (buy ? 'koreksi turun' : 'koreksi naik') + ' ke ' + fmt(pullbackLevel.price) + ' (' + pullbackLevel.tags.join(' + ') +
+        ') lalu muncul engulfing/pin bar searah ' + dir + ' dan struktur tidak patah, MAKA ENTRY ' + dir + ' di sekitar ' + fmt(pullbackLevel.price) +
+        ' (close candle konfirmasi; tetap bukan sinyal entri) menuju ' + fmt(targetPrice) + ' (' + report.target.kind + ').');
+    }
+    sc.push('JIKA close ' + (buy ? 'menembus lalu bertahan di atas ' : 'menembus lalu bertahan di bawah ') + fmt(targetPrice) +
+      ' (' + report.target.kind + '), MAKA entry lanjutan di retest ' + fmt(targetPrice) + ' dengan konfirmasi; ' + (function () {
+        var nxt = (buy ? levels.above : levels.below).filter(function (l) { return buy ? l.price > targetPrice + 0.3 * atrV : l.price < targetPrice - 0.3 * atrV; })[0];
+        return nxt ? 'level berikutnya ' + fmt(nxt.price) + ' (' + nxt.tags.join(' + ') + ') jadi tujuan lanjutan.' : 'belum ada level lanjutan yang tercatat — tunggu struktur baru.';
+      })());
+    // Tujuan arah lawan harus berada MELEWATI invalidasi (bukan di antara
+    // harga dan invalidasi): level peta terdekat di luar invalidasi, atau
+    // proyeksi 1,5xATR dari invalidasi.
+    var beyond = (buy ? levels.below : levels.above).filter(function (l) {
+      return buy ? l.price < inval.used - 0.1 * atrV : l.price > inval.used + 0.1 * atrV;
+    })[0] || null;
+    var oppTarget = beyond ? { price: beyond.price, txt: beyond.tags.join(' + ') }
+      : { price: inval.used + (buy ? -1 : 1) * 1.5 * atrV, txt: 'proyeksi 1,5× ATR dari invalidasi' };
+    sc.push('JIKA close ' + (buy ? 'di bawah ' : 'di atas ') + invTxt + ', MAKA bacaan ' + dir + ' gugur — arah lawan menuju ' +
+      fmt(oppTarget.price) + ' (' + oppTarget.txt + ').');
+    if (inval.nearTight) {
+      sc.push('Catatan: swing terdekat ' + fmt(inval.nearest.price) + ' hanya ' + (inval.nearDist / atrV).toFixed(1) +
+        '× ATR dari harga — itu noise, bukan level batal; skenario memakai ' + fmt(inval.used) + '.');
+    }
+    if (rr != null) {
+      sc.push('R:R skenario ≈ ' + rr.toFixed(1) + ':1 (reward ' + fmt(reward) + ' ke ' + fmt(targetPrice) + ' vs risiko ' + fmt(inval.usedDist) +
+        ' ke invalidasi realistis)' + (rr < 1 ? ' — di bawah 1, secara struktur kurang menarik; tunggu harga lebih dekat ke area dukung.' : '.'));
+    }
+    sc.push('Plan terfilter dan panah di chart tetap memakai definisi backtest aslinya (M5 target 2R, M15 likuiditas terdekat, M30/H1/H4 target 1,5R; invalidasi sesuai definisi tiap TF) — laporan/grade ini tidak mengubah plan, sinyal, maupun paper.');
+    var scen = put('scen', 'Skenario if/then & invalidasi realistis', sc);
+
+    // -- Apa yang mengubah pandangan
+    var ch = [];
+    opposes.slice(0, 3).forEach(function (x) { if (x.fix) ch.push('Menguatkan bacaan (' + (LEDGER_NAMES[x.key] || x.key) + '): ' + x.fix + '.'); });
+    supports.slice(0, 2).forEach(function (x) { if (x.brk) ch.push('Melemahkan bacaan (' + (LEDGER_NAMES[x.key] || x.key) + '): ' + x.brk + '.'); });
+    ch.push('Membatalkan bacaan: close ' + (buy ? 'di bawah ' : 'di atas ') + fmt(inval.used) + '.');
+    if (news.risk === 'info' && news.nearest) ch.push('Berita ' + news.nearest.name + ' (' + wibClock(news.nearest.t) + ') bisa membalik suasana — nilai ulang sesudah rilis.');
+    var changes = put('changes', 'Apa yang mengubah pandangan', ch);
+
+    // -- Keraguan & kontradiksi (menggantikan keraguan lama; ledger sudah mencakup semuanya)
+    var db = supports.map(function (x) { return 'Mendukung ' + tag(x.w) + ': ' + x.label + '.'; })
+      .concat(opposes.map(function (x) { return 'Menentang ' + tag(x.w) + ': ' + x.label + '.'; }));
+    if (!opposes.length) db.push('Tidak ada penentang menonjol dari konteks TF besar, struktur, likuiditas, sesi, maupun berita saat ini.');
+    var doubt = put('doubt', 'Detail faktor (mendukung & menentang)', db);
+    if (inval.nearTight) audit.push('Invalidasi swing terdekat di dalam noise (' + (inval.nearDist / atrV).toFixed(1) + '× ATR) — R:R dari swing itu menyesatkan, dipakai invalidasi realistis ' + fmt(inval.used) + '.');
+    var auditSec = audit.length ? put('audit', 'Catatan konsistensi', audit) : null;
+
+    // -- rakit ulang urutan: ringkasan, top-down, peta, skenario, perubahan, pasar, struktur, elliott, audit, keraguan
+    var filteredIdx = find('filtered');
+    var filtered = filteredIdx >= 0 ? sections[filteredIdx] : null;
+    function keep(kind) { var i2 = find(kind); return i2 >= 0 ? sections[i2] : null; }
+    var out = [];
+    if (filtered) out.push(filtered);
+    // Urutan laporan Claude + section dalam v24 dipertahankan
+    // (rezim/momentum/sesi/sintesis tidak dibuang). 'why'/'ctx'/'plan'
+    // lama digantikan ringkasan/tabel top-down/skenario di atas.
+    [summary, newSecs.topdown, newSecs.levels, scen, changes, newSecs.market,
+     keep('regime'), keep('momentum'), keep('struct'), keep('session'),
+     keep('elliott'), keep('synthesis'), auditSec, doubt]
+      .forEach(function (x) { if (x) out.push(x); });
+    d.sections = out;
+    d.report = report;
+  }
+
   /* Pilih bukti visual setup ini saja (keputusan user 16 Des 2026):
      sesudah klik Analisa AI pun jangan gambar semua layer. Yang digambar
      hanya indikator yang benar-benar menyumbang skor/narasi setup saat
@@ -3501,6 +4198,7 @@
     var lastClosed = candles.length ? candles[candles.length - 1] : null;
     var result = {
       ok: false, candles: candles, patterns: [], top: null, trade: null,
+      symbol: normalizeSymbol(opts.symbol || 'XAUUSD'),
       tf: opts.tf || null, entryDisabled: false,
       zona: null, zonaSignal: null, harmonic: null, elliott: null,
       swings: [], sr: { support: null, resistance: null }, divergence: null,
@@ -3649,6 +4347,14 @@
     // Analisa dalam hanya M15 ke atas; M1/M5 tetap ringkas seperti semula.
     result.deep = !planScanOnly && isDeepTf(opts.tf)
       ? buildDeepAnalysis(result, opts.higherCandles, now) : null;
+    // v25 laporan profesional deskriptif. Dilewati pada panggilan
+    // rekursif riwayat sinyal (skipFilteredSignal) agar tidak
+    // memperlambat deteksi/paper; kegagalan laporan tidak boleh
+    // merusak analisa/plan/sinyal lama.
+    if (result.deep && !opts.skipFilteredSignal) {
+      try { augmentDeepReport(result, opts); }
+      catch (e) { result.deep.reportError = String(e && e.message || e); }
+    }
     // Plan terfilter M5/M15/M30/H1/H4; statusnya masuk kartu ANALISA AI
     // sebagai bagian tersendiri, tidak dicampur bagian lain. Keputusan
     // plan = saat candle close terakhir tutup (bukan harga berjalan).
@@ -3664,6 +4370,7 @@
           var decisionClose = sigCandles[idx].t +
             TF_DURATION_MINUTES[opts.tf] * 60000;
           var hist = analyze(win, {
+            symbol: result.symbol,
             tf: opts.tf, zona: null, higherCandles: opts.higherCandles,
             now: decisionClose, decisionClose: decisionClose,
             skipFilteredSignal: true
@@ -3676,7 +4383,7 @@
     }
     if (result.deep && result.filteredPlan) {
       result.deep.sections.unshift({ kind: 'filtered',
-        title: FILTERED_PLAN_LABEL,
+        title: result.filteredPlan.label || FILTERED_PLAN_LABEL,
         items: [result.filteredPlan.sentence] });
     }
     if (result.deep && result.deep.drawnLevels.length) {
@@ -3723,8 +4430,23 @@
   function mount(root, opts) {
     opts = opts || {};
     if (!root) throw new Error('MATARY_AI_ANALYST.mount: elemen root kosong');
+    // Selector simbol v27: hanya XAUUSD/BTCUSD (opts.symbols boleh
+    // membatasi, simbol tak didukung dibuang; awal tak didukung -> XAUUSD).
+    var symbolList = (Array.isArray(opts.symbols) && opts.symbols.length
+      ? opts.symbols : SUPPORTED_SYMBOLS)
+      .map(normalizeSymbol)
+      .filter(function (sym, i, arr) {
+        return isSupportedSymbol(sym) && arr.indexOf(sym) === i;
+      });
+    if (!symbolList.length) symbolList = SUPPORTED_SYMBOLS.slice();
+    var initialSymbol = normalizeSymbol(opts.symbol || 'XAUUSD');
+    if (symbolList.indexOf(initialSymbol) < 0) initialSymbol = symbolList[0];
+    // Data demo lama (demoM5/demoM1/demoH4/demoD1/dataByTf) milik
+    // simbol ini saja; simbol lain hanya dari opts.demoBySymbol agar
+    // candle emas tidak pernah tampil sebagai BTC (atau sebaliknya).
+    var demoSymbol = normalizeSymbol(opts.demoSymbol || initialSymbol);
     var state = {
-      symbol: opts.symbol || 'XAUUSD',
+      symbol: initialSymbol,
       tf: opts.tf || 'M30',
       candles: [],
       analysis: null,
@@ -3767,29 +4489,33 @@
         })();
     var lockedPlans = {};
     function lockKey(tf) {
+      // Kunci localStorage per simbol+TF: plan BTC dan emas terpisah.
       return 'matary-ai-plan-lock-v1:' + state.symbol + ':' + tf;
     }
+    function lockMemKey(tf, symbol) {
+      return (symbol || state.symbol) + '|' + tf;
+    }
     function saveLock(lock) {
-      lockedPlans[lock.tf] = lock;
+      lockedPlans[lockMemKey(lock.tf, lock.symbol)] = lock;
       if (lockStorage) {
         try { lockStorage.setItem(lockKey(lock.tf), JSON.stringify(lock)); }
         catch (e) { /* kuota penuh: kunci tetap jalan di memori */ }
       }
     }
     function removeStoredLock(tf) {
-      delete lockedPlans[tf];
+      delete lockedPlans[lockMemKey(tf)];
       if (lockStorage) {
         try { lockStorage.removeItem(lockKey(tf)); } catch (e) {}
       }
     }
     function loadLock(tf) {
-      if (lockedPlans[tf]) return lockedPlans[tf];
+      if (lockedPlans[lockMemKey(tf)]) return lockedPlans[lockMemKey(tf)];
       if (!lockStorage) return null;
       try {
         var raw = lockStorage.getItem(lockKey(tf));
         if (!raw) return null;
         var lock = JSON.parse(raw);
-        lockedPlans[tf] = lock;
+        lockedPlans[lockMemKey(tf)] = lock;
         return lock;
       } catch (e) { return null; }
     }
@@ -3836,10 +4562,12 @@
               PLAN_LOCK_TIMEOUT_BARS + ' bar sejak awal plan).'
             : formedText + '; plan ini sudah selesai — statusnya di bawah, ' +
               'bukan plan aktif baru.')
-          : formedText + '. Candle close berikutnya hanya memperbarui ' +
-            'penanda status, plan tidak dihitung ulang.';
+          : formedText + '. Plan pakem: tidak ganti selama belum ' +
+            'invalid (close menembus invalidasi) dan belum tercapai ' +
+            'target — candle baru hanya memperbarui penanda status.';
         return '<p class="maa-zona-note">' + head +
-          ' Klik <b>Analisa AI</b> untuk analisa baru.' +
+          ' Klik <b>Analisa AI</b> menganimasi ulang plan yang sama; ' +
+          'plan baru hanya sesudah plan ini selesai.' +
           (formingL
             ? ' Harga berjalan <b>' + fmt(formingL.c) + '</b> hanya info penanda, tidak masuk perhitungan plan terkunci.'
             : '') + '</p>';
@@ -3877,6 +4605,20 @@
     sourceBar.setAttribute('role', 'status');
 
     var controls = el('div', 'maa-controls');
+    var symbolGroup = el('div', 'maa-group maa-symbols');
+    symbolGroup.setAttribute('role', 'group');
+    symbolGroup.setAttribute('aria-label', 'Simbol');
+    symbolList.forEach(function (sym) {
+      var b = el('button',
+        'maa-btn maa-symbol-btn' + (sym === state.symbol ? ' is-active' : ''),
+        sym);
+      b.type = 'button';
+      b.setAttribute('aria-pressed', sym === state.symbol ? 'true' : 'false');
+      b.setAttribute('aria-label', 'Simbol ' + sym);
+      b.addEventListener('click', function () { setSymbol(sym); });
+      b.dataset.symbol = sym;
+      symbolGroup.appendChild(b);
+    });
     var tfGroup = el('div', 'maa-group');
     tfGroup.setAttribute('role', 'group');
     tfGroup.setAttribute('aria-label', 'Timeframe');
@@ -3924,6 +4666,7 @@
     var analyzeBtn = el('button', 'maa-btn maa-analyze', 'Analisa AI');
     analyzeBtn.type = 'button';
     analyzeBtn.addEventListener('click', function () { runAnalysis(true, true); });
+    controls.appendChild(symbolGroup);
     controls.appendChild(tfGroup); controls.appendChild(layerGroup);
     controls.appendChild(zoomGroup); controls.appendChild(analyzeBtn);
 
@@ -4030,13 +4773,24 @@
       var a = state.analysis;
       return a && a.tf === state.tf ? a : null;
     }
+    function zonaUnavailableText() {
+      var reason = state.zonaStatus && state.zonaStatus.reason
+        ? state.zonaStatus.reason
+        : 'Zona dashboard ' + state.symbol + ' ' + state.tf +
+          ' belum tersedia.';
+      if (state.symbol === 'BTCUSD') {
+        reason += ' Zona BTCUSD M1/M5 hanya dari EA zona di chart ' +
+          'BTCUSD; belum ada data zona BTC — panel tidak mengarang zona.';
+      }
+      return reason;
+    }
     function renderPlainPanel() {
       var z = currentZona();
       var price = state.candlesTf === state.tf && state.candles.length
         ? state.candles[state.candles.length - 1].c : null;
       if (!zonaVisibleTf(state.tf)) {
         panel.innerHTML = '<div class="maa-card maa-plain"><strong>Chart polos • ' +
-          esc(state.tf) + '</strong>' +
+          esc(state.symbol) + ' ' + esc(state.tf) + '</strong>' +
           (state.loading
             ? '<p>Memuat candle ' + esc(state.tf) + '…</p>'
             : price != null
@@ -4058,7 +4812,7 @@
         return;
       }
       var html = '<div class="maa-card maa-plain"><strong>Zona BR1/BR2 • ' +
-        esc(state.tf) + '</strong>';
+        esc(state.symbol) + ' ' + esc(state.tf) + '</strong>';
       if (state.loading) {
         html += '<p>Memuat candle ' + esc(state.tf) + '… zona timeframe ' +
           'sebelumnya tidak ditampilkan di chart ini.</p>';
@@ -4073,12 +4827,9 @@
               fmt(z.zones[k].bottom) + ' – ' + fmt(z.zones[k].top) +
               '</span><span>' + zonaStatusText(z, k) + '</span></li>';
           }).join('') + '</ul>' +
-          (z.source === 'demo'
-            ? '<p class="maa-zona-note">Zona demo dari data demo historis.</p>' : '');
+          zoneSourceHtml(z);
       } else {
-        html += '<p>' + esc(state.zonaStatus && state.zonaStatus.reason
-          ? state.zonaStatus.reason
-          : 'Zona dashboard ' + state.tf + ' belum tersedia.') + '</p>';
+        html += '<p>' + esc(zonaUnavailableText()) + '</p>';
       }
       html += closeNoteHtml(null) +
         (state.lockNote
@@ -4124,7 +4875,9 @@
     var panel = el('div', 'maa-panel');
     panel.setAttribute('aria-live', 'polite');
 
-    var disclaimer = el('p', 'maa-disclaimer',
+    var disclaimer = el('p', 'maa-disclaimer', '');
+    function refreshDisclaimer() {
+      disclaimer.textContent =
       'Analisa teknikal otomatis untuk edukasi, bukan rekomendasi investasi. Sinyal zona BR1/BR2 M1/M5 ' +
       'memakai zona EA yang sama dengan dashboard; sinyal entri plan terfilter M5/M15/M30/H1/H4 adalah kandidat edge ' +
       'yang sedang diuji paper. Pola wedge/triangle/channel/Wolfe hanya info deskriptif, ' +
@@ -4135,13 +4888,22 @@
       'Zona BR1/BR2 hanya ditampilkan di chart M1 dan M5. ' +
       'Analisa dihitung hanya dari candle yang sudah close; candle berjalan hanya info harga. ' +
       'Plan dikunci dari titik awal terbentuknya (dipindai mundur saat klik Analisa AI) sampai target/invalidasi kena atau timeout 96 bar sejak awal; klik lagi mencari plan aktif terbaru dari awalnya. ' +
-      'Selalu pakai manajemen risiko.');
+      (state.symbol === 'BTCUSD'
+        ? 'BTCUSD: plan terfilter memakai aturan dari emas, belum teruji di BTC, uji paper; zona BTC M1/M5 hanya dari EA zona chart BTCUSD. '
+        : '') +
+      'Selalu pakai manajemen risiko.';
+    }
+    refreshDisclaimer();
 
     root.appendChild(head); root.appendChild(sourceBar); root.appendChild(controls);
     root.appendChild(stepsBox); root.appendChild(chartWrap); root.appendChild(panel);
     root.appendChild(disclaimer);
 
     function setSource(label, isWarn) {
+      if (label && state.symbol === 'BTCUSD' &&
+          label.indexOf('belum teruji di BTC') < 0) {
+        label += ' Plan terfilter BTCUSD: ' + BTC_UNTESTED_NOTE + '.';
+      }
       state.sourceLabel = label;
       sourceBar.textContent = label;
       // Kuning untuk demo historis DAN data live yang basi — keduanya
@@ -4157,9 +4919,25 @@
       if (jam < 48) return jam + ' jam ' + (min % 60) + ' menit';
       return Math.floor(jam / 24) + ' hari';
     }
-    setSource(state.sourceLabel, /DEMO/i.test(state.sourceLabel));
+    setSource((opts.sourceLabelBySymbol &&
+        opts.sourceLabelBySymbol[state.symbol]) || state.sourceLabel,
+      /DEMO|belum tersedia/i.test(
+        (opts.sourceLabelBySymbol &&
+          opts.sourceLabelBySymbol[state.symbol]) || state.sourceLabel));
 
     function demoCandles(tf) {
+      var bySym = opts.demoBySymbol && opts.demoBySymbol[state.symbol];
+      if (bySym) {
+        if (bySym.dataByTf && bySym.dataByTf[tf]) return bySym.dataByTf[tf];
+        if (tf === 'M1') return (bySym.M1 && bySym.M1.length) ? bySym.M1 : [];
+        if (tf === 'H4' && bySym.H4 && bySym.H4.length) return bySym.H4;
+        if (tf === 'D1' && bySym.D1 && bySym.D1.length) return bySym.D1;
+        if (bySym.M5 && bySym.M5.length) return resample(bySym.M5, TF_MINUTES[tf]);
+        return [];
+      }
+      // Demo lama hanya untuk demoSymbol; simbol lain kosong jujur,
+      // tidak memakai candle simbol sebelah.
+      if (state.symbol !== demoSymbol) return [];
       if (opts.dataByTf && opts.dataByTf[tf]) return opts.dataByTf[tf];
       // M1 demo WAJIB dari sampel M1 asli (opts.demoM1). Sampel demo dasar
       // adalah data M5; me-resample-nya ke 1 menit = mengarang bar, jadi
@@ -4176,15 +4954,16 @@
 
     // v22 hemat D1: cache candle live per TF untuk refresh incremental
     // (?since= hanya bar terbaru, bukan 240 bar tiap menit).
-    var liveCandleCache = {};
+    var liveCandleCache = {}; // kunci simbol|TF
     function loadCandles(tf, seq, incremental) {
+      var cacheKey = state.symbol + '|' + tf;
       // Respons hanya berlaku untuk TF yang masih aktif: muatan TF yang
       // sudah ditinggalkan (klik TF lain / refresh basi) dibuang.
       var isCurrent = function () {
         return (seq == null || seq === state.loadSeq) && tf === state.tf;
       };
       if (opts.apiUrl && !opts.demoOnly && typeof fetch === 'function') {
-        var cached = incremental ? liveCandleCache[tf] : null;
+        var cached = incremental ? liveCandleCache[cacheKey] : null;
         var tfMs0 = (TF_MINUTES[tf] || 30) * 60000;
         var since = cached && cached.length >= 60
           ? cached[cached.length - 1].t - tfMs0 : null;
@@ -4222,12 +5001,12 @@
                   candles[gi - 1].t >= since) { gap = true; break; }
             }
             if (gap) {
-              delete liveCandleCache[tf];
+              delete liveCandleCache[cacheKey];
               return loadCandles(tf, seq, false);
             }
           }
           if (candles.length < minBars) throw new Error('data candle kosong');
-          liveCandleCache[tf] = candles;
+          liveCandleCache[cacheKey] = candles;
           var latestT = candles[candles.length - 1].t;
           var tfMs = (TF_MINUTES[tf] || 30) * 60000;
           // Jujur soal kebasian: percaya flag stale server, dan cek sendiri
@@ -4254,11 +5033,18 @@
           }
           return candles;
         }).catch(function () {
+          var demo = demoCandles(tf);
           if (isCurrent()) {
             state.dataLive = false;
-            setSource('DATA DEMO HISTORIS — endpoint candle belum tersedia / gagal dimuat. Bukan harga live.', true);
+            setSource(demo.length
+              ? 'DATA DEMO HISTORIS ' + state.symbol +
+                ' — endpoint candle belum tersedia / gagal dimuat. Bukan harga live.'
+              : 'Data candle ' + state.symbol + ' belum tersedia — EA feeder ' +
+                'di chart ' + state.symbol +
+                ' belum mengirim / endpoint gagal. Bukan harga live.',
+              true);
           }
-          return demoCandles(tf);
+          return demo;
         });
       }
       if (isCurrent()) state.dataLive = false;
@@ -4272,6 +5058,7 @@
       if (!zonaVisibleTf(state.tf)) return;
       if (!isLiveMode()) applyZonaResult(demoZonaResult(state.tf), state.tf);
       var fresh = analyze(state.candles, {
+        symbol: state.symbol,
         tf: state.tf, zona: state.zona,
         zonaUnavailableReason: state.zonaStatus && state.zonaStatus.reason,
         now: nowMs()
@@ -4329,6 +5116,83 @@
       draw(1);
       renderPanel();
       return true;
+    }
+
+    /* Ganti simbol = kembali polos seperti ganti TF: candle/zona/
+       analisa/plan simbol lama dibersihkan seketika, muatan lama
+       dibuang lewat loadSeq, plan pakem simbol+TF tujuan direstore
+       bila ada. Poll zona gabungan mengikuti simbol aktif lewat
+       event a1:analyst-symbol (dashboard) — tidak poll dua simbol. */
+    function setSymbol(sym) {
+      sym = normalizeSymbol(sym);
+      if (symbolList.indexOf(sym) < 0 || sym === state.symbol) return;
+      if (state.anim) cancelAnimation();
+      state.busy = false;
+      var seq = ++state.loadSeq;
+      state.symbol = sym;
+      state.candles = [];
+      state.candlesTf = null;
+      state.closedSig = null;
+      state.zona = null;
+      state.zonaStatus = null;
+      state.zonaSig = null;
+      state.analysis = null;
+      state.evidence = null;
+      state.analysisRequested = false;
+      state.lock = null;
+      state.lockAgeBars = 0;
+      state.lockNote = null;
+      state.view = null;
+      state.hoverI = null;
+      state.loading = true;
+      state.dataLive = false;
+      higherCache = { key: null, at: 0, data: null };
+      analyzeBtn.disabled = true;
+      badge.textContent = state.symbol + ' • ' + state.tf;
+      canvas.setAttribute('aria-label', 'Chart candlestick ' + state.symbol +
+        ' dengan gambar pola teknikal otomatis. Roda mouse atau cubit untuk zoom, ' +
+        'seret untuk geser, klik dua kali untuk reset zoom, tombol + - 0 di keyboard.');
+      symbolGroup.querySelectorAll('button').forEach(function (b) {
+        var on = b.dataset.symbol === sym;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      refreshDisclaimer();
+      var demoLabel = opts.sourceLabelBySymbol &&
+        opts.sourceLabelBySymbol[sym];
+      setSource(demoLabel || ('Memuat candle ' + sym + ' ' + state.tf + '…'),
+        !!demoLabel && /DEMO|belum tersedia/i.test(demoLabel));
+      if (typeof opts.onSymbolChange === 'function') {
+        try { opts.onSymbolChange(sym); } catch (e) {}
+      }
+      try {
+        if (typeof window !== 'undefined') window.A1AnalystSymbol = sym;
+        if (typeof document !== 'undefined' && document.dispatchEvent &&
+            typeof CustomEvent === 'function') {
+          document.dispatchEvent(new CustomEvent('a1:analyst-symbol',
+            { detail: { symbol: sym } }));
+        }
+      } catch (e) {}
+      refreshModeUI();
+      draw(1);
+      renderPlainPanel();
+      var tf = state.tf;
+      Promise.all([loadCandles(tf, seq), loadDashboardZona(tf)])
+        .then(function (pair) {
+          if (seq !== state.loadSeq || tf !== state.tf ||
+              sym !== state.symbol) return;
+          if (pair[1]) applyZonaResult(pair[1], tf);
+          state.candles = pair[0];
+          state.candlesTf = tf;
+          state.loading = false;
+          state.view = null;
+          state.hoverI = null;
+          if (!restoreLock(tf)) showPlain();
+        }, function () {
+          if (seq !== state.loadSeq || sym !== state.symbol) return;
+          state.loading = false;
+          showPlain();
+        });
     }
 
     function setTf(tf) {
@@ -4504,6 +5368,15 @@
       });
     }
 
+    function truncateHigher(higherCandles, uptoT) {
+      var out = {};
+      Object.keys(higherCandles || {}).forEach(function (htf) {
+        var list = higherCandles[htf];
+        out[htf] = Array.isArray(list)
+          ? list.filter(function (c) { return c.t <= uptoT; }) : list;
+      });
+      return out;
+    }
     function runAnalysis(animate, explicit) {
       // Data TF aktif belum tiba / candle bukan milik TF aktif:
       // jangan analisa (dan jangan tampilkan zona TF lain).
@@ -4543,6 +5416,54 @@
 
     function doRunAnalysis(animate, explicit, higherCandles) {
       if (state.loading || state.candlesTf !== state.tf) return Promise.resolve();
+      /* Pakem (v23): klik Analisa AI saat plan terkunci TF ini belum
+         selesai TIDAK memindai ulang / mengganti origin — plan yang
+         sama dianimasikan ulang. Kunci dicari di state lalu storage
+         (refresh/ganti TF), divalidasi terhadap candle terbaru, dan
+         statusnya diperbarui; hanya bila sudah selesai/timeout atau
+         tidak nyambung klik membuat plan baru. */
+      if (explicit) {
+        var existingLock = (state.lock && state.lock.tf === state.tf &&
+            !state.lock.finished) ? state.lock : loadLock(state.tf);
+        if (existingLock && !existingLock.finished) {
+          var ev = validatePlanLock(existingLock, state.candles,
+            state.symbol, state.tf, nowMs());
+          if (ev.ok) {
+            state.candles = ev.merged;
+            state.candlesTf = state.tf;
+            state.analysis = cloneJson(existingLock.analysis);
+            state.evidence = state.analysis.evidence || null;
+            if (state.evidence) {
+              state.layers = Object.assign({}, state.evidence.layers);
+            }
+            state.analysisRequested = true;
+            state.lock = existingLock;
+            state.lockNote = null;
+            overlayFreshZona(existingLock);
+            var er = refreshLockedPlan(state.analysis, existingLock,
+              state.candles, state.tf, nowMs());
+            state.lockAgeBars = er.ageBars;
+            if (!er.finished) {
+              state.closedSig = closedSignature(state.candles, state.tf);
+              refreshModeUI();
+              // Animasi ulang plan yang sama persis.
+              var durReuse = isNum(opts.animationMs)
+                ? clamp(opts.animationMs, 0, 10000) : 4200;
+              if (animate && opts.animate !== false && durReuse > 0) {
+                return animateAnalysis(durReuse, true, animate);
+              }
+              markSteps(1); draw(1); renderPanel();
+              return Promise.resolve();
+            }
+            finishLock(er.reason);
+            // Plan lama baru saja terbukti selesai: lanjut membuat
+            // plan baru di bawah (satu-satunya jalan ganti plan).
+          } else {
+            removeStoredLock(state.tf);
+            if (state.lock && state.lock.tf === state.tf) state.lock = null;
+          }
+        }
+      }
       state.analysisRequested = true;
       refreshModeUI();
       if (state.busy) {
@@ -4563,6 +5484,7 @@
       var ctx = higherCandles && higherCandles.higherCandles !== undefined
         ? higherCandles : { higherCandles: higherCandles || {}, signalCandles: null };
       var currentAnalysis = analyze(state.candles, {
+        symbol: state.symbol,
         tf: state.tf, zona: state.zona,
         zonaUnavailableReason: state.zonaStatus && state.zonaStatus.reason,
         higherCandles: ctx.higherCandles,
@@ -4589,12 +5511,17 @@
             if (idx === lastClosedI) return currentAnalysis;
             var win = closed.slice(Math.max(0, idx - 239), idx + 1);
             var hist = analyze(win, {
+              symbol: state.symbol,
               tf: state.tf,
               zona: zonaVisibleTf(state.tf) && isLiveMode() ? null : undefined,
               demoZona: zonaVisibleTf(state.tf) && !isLiveMode(),
               zonaUnavailableReason: state.zonaStatus &&
                 state.zonaStatus.reason,
-              higherCandles: ctx.higherCandles,
+              // Konteks TF besar dipotong per bar historis: memakai
+              // konteks hari ini untuk bar lama membuat kandidat
+              // historis berubah tiap candle baru (origin bergeser).
+              higherCandles: truncateHigher(ctx.higherCandles,
+                closed[idx].t),
               now: closed[idx].t + durMs,
               decisionClose: closed[idx].t + durMs,
               planScanOnly: true, skipFilteredSignal: true
@@ -4617,12 +5544,13 @@
           var originWin = closedNow.slice(
             Math.max(0, ep.originI - 239), ep.originI + 1);
           var originAnalysis = analyze(originWin, {
+            symbol: state.symbol,
             tf: state.tf,
             zona: zonaVisibleTf(state.tf) && isLiveMode() ? null : undefined,
             demoZona: zonaVisibleTf(state.tf) && !isLiveMode(),
             zonaUnavailableReason: state.zonaStatus &&
               state.zonaStatus.reason,
-            higherCandles: ctx.higherCandles,
+            higherCandles: truncateHigher(ctx.higherCandles, ep.originT),
             signalCandles: (ctx.signalCandles || state.candles)
               .filter(function (c) { return c.t <= ep.originT; }),
             now: ep.originCloseT, decisionClose: ep.originCloseT
@@ -4666,7 +5594,8 @@
                 });
                 if (fpSec) fpSec.items[0] = fpNow.sentence;
                 else originAnalysis.deep.sections.unshift({
-                  kind: 'filtered', title: FILTERED_PLAN_LABEL,
+                  kind: 'filtered',
+                  title: fpNow.label || FILTERED_PLAN_LABEL,
                   items: [fpNow.sentence] });
               }
             }
@@ -4700,6 +5629,9 @@
       state.evidence = state.analysis.evidence || null;
       if (state.evidence) state.layers = Object.assign({}, state.evidence.layers);
       var duration = isNum(opts.animationMs) ? clamp(opts.animationMs, 0, 10000) : 4200;
+      return animateAnalysis(duration, explicit, animate);
+    }
+    function animateAnalysis(duration, explicit, animate) {
       // Klik eksplisit user selalu beranimasi (dia yang meminta);
       // autoplay load awal menghormati prefers-reduced-motion.
       var doAnim = !!animate && opts.animate !== false && duration > 0 &&
@@ -4871,7 +5803,9 @@
       // Ruang proyeksi di kanan menyusut mengikuti zoom agar saat zoom
       // masuk penuh (24 bar) chart tidak separuh kosong.
       var future = clamp(Math.round(visible / 6), 4, 20);
-      var axisW = 62, timeH = 20, padL = 6, padT = 10;
+      // Sumbu harga BTC lebih lebar: "97,123.45" tidak terpotong.
+      var axisW = state.symbol === 'BTCUSD' ? 76 : 62,
+        timeH = 20, padL = 6, padT = 10;
       var plotW = wrapW - axisW - padL;
       var paneCount = a ? ((state.layers.rsi ? 1 : 0) + (state.layers.macd ? 1 : 0)) : 0;
       var paneH = paneCount === 2 ? Math.round(cssH * 0.13)
@@ -5498,22 +6432,42 @@
         var fpTip = path(fp.points, fpPr, fpColor, 3.4, [10, 4],
           fpState === 'invalidated' ? 0.5 : 0.98);
         if (fpPr >= 1) label(fp.arrowLabel, fpTip, fpColor, buy);
-        if (fp.status === 'sinyal-aktif' && fp.signal && fpPr >= 1) {
-          ctx.save();
-          ctx.font = 'bold 10px ui-monospace, monospace';
-          [[fp.entry, '#e9faff', 'ENTRY ' + fmt(fp.entry)],
-           [fp.stop, '#e5484d', 'STOP ' + fmt(fp.stop)],
-           [fp.target, '#2ebd85', 'TARGET ' + (fp.targetLabel || '1,5R') + ' ' + fmt(fp.target)]]
-            .forEach(function (row) {
-              var yy = clamp(y(row[0]), padT + 12, padT + plotH - 4);
-              ctx.strokeStyle = row[1]; ctx.setLineDash([6, 5]);
-              ctx.beginPath(); ctx.moveTo(x(lastI), yy);
-              ctx.lineTo(padL + plotW, yy); ctx.stroke();
-              ctx.setLineDash([]); ctx.fillStyle = row[1];
-              ctx.fillText(row[2], Math.max(padL + 4, padL + plotW - 150), yy - 4);
-            });
-          ctx.restore();
+      }
+      // Garis TP/SL plan (v26): horizontal putus-putus dari bar awal
+      // plan terbentuk (jangkar lastI) sampai ujung kanan, label
+      // ber-pill di kanan dengan jarak antar-label dijaga agar tidak
+      // menumpuk menutupi candle.
+      var lvlPr = phase(prog, 0.75, 1);
+      if (lvlPr > 0) {
+        var lvls = planLevelLines(a).map(function (l) {
+          return { label: l.label, color: l.color,
+            yy: clamp(y(l.price), padT + 10, padT + plotH - 6) };
+        }).sort(function (p, q) { return p.yy - q.yy; });
+        for (var li = 1; li < lvls.length; li++) {
+          if (lvls[li].yy - lvls[li - 1].yy < 18) {
+            lvls[li].yy = lvls[li - 1].yy + 18;
+          }
         }
+        ctx.save();
+        ctx.globalAlpha = lvlPr;
+        ctx.font = 'bold 10px ui-monospace, monospace';
+        lvls.forEach(function (l) {
+          ctx.strokeStyle = l.color; ctx.lineWidth = 1.4;
+          ctx.setLineDash([7, 5]);
+          ctx.beginPath();
+          ctx.moveTo(clamp(x(lastI), padL, padL + plotW), l.yy);
+          ctx.lineTo(padL + plotW, l.yy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          var w = textW(ctx, l.label) + 10;
+          var lx = clamp(padL + plotW - w - 2, padL + 2, padL + plotW - w - 2);
+          var ly = clamp(l.yy - 18, padT + 2, padT + plotH - 18);
+          ctx.fillStyle = 'rgba(5,9,20,.82)';
+          ctx.fillRect(lx, ly, w, 16);
+          ctx.fillStyle = l.color;
+          ctx.fillText(l.label, lx + 5, ly + 12);
+        });
+        ctx.restore();
       }
       ctx.font = '10px ui-monospace, monospace';
     }
@@ -5895,8 +6849,21 @@
        M1/M5 memakai narasi ringkas yang dibersihkan dari unsur zona. */
     function analysisSectionsHtml(sections) {
       return sections.map(function (sc, si) {
+        var badge = sc.badge
+          ? ' <span class="maa-grade maa-grade-' + esc(sc.badge.tone) + '">' + esc(sc.badge.text) + '</span>' : '';
+        var table = '';
+        if (sc.table && sc.table.rows && sc.table.rows.length) {
+          table = '<div class="maa-tf-wrap"><table class="maa-tf-table"><thead><tr>' +
+            sc.table.header.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') +
+            '</tr></thead><tbody>' +
+            sc.table.rows.map(function (rw) {
+              var al = String(rw[3] || '');
+              var cls = al === 'selaras' ? ' class="is-ok"' : al === 'berlawanan' ? ' class="is-bad"' : '';
+              return '<tr' + cls + '>' + rw.map(function (c) { return '<td>' + esc(c) + '</td>'; }).join('') + '</tr>';
+            }).join('') + '</tbody></table></div>';
+        }
         return '<div class="maa-narr-sec maa-narr-' + sc.kind + '" style="--d:' + (si * 110) + 'ms">' +
-          '<h4>' + esc(sc.title) + '</h4><ul>' +
+          '<h4>' + esc(sc.title) + badge + '</h4>' + table + '<ul>' +
           sc.items.map(function (it) { return '<li>' + esc(it) + '</li>'; }).join('') +
           '</ul></div>';
       }).join('');
@@ -5905,12 +6872,16 @@
       var dir = a.zonaSignal && a.zonaSignal.waitedDirection;
       var tone = dir === 'BUY' ? 'is-buy' : dir === 'SELL' ? 'is-sell' : '';
       var head = '<div class="maa-card maa-narr maa-analysis ' + tone + '">' +
-        '<div class="maa-trade-head"><strong>ANALISA AI • ' + esc(state.tf) + '</strong>' +
+        '<div class="maa-trade-head"><strong>ANALISA AI • ' +
+        esc(state.symbol) + ' ' + esc(state.tf) + '</strong>' +
         '<span class="maa-score">' + (a.deep ? 'analisa dalam M15+' : 'bacaan teknikal') +
         ' — deskriptif</span></div>';
       var foot = '<p class="maa-narr-foot">Bacaan teknikal deskriptif — bukan rekomendasi ' +
         'investasi dan bukan probabilitas menang. Sinyal entri plan terfilter hanya aktif ' +
-        'sesudah candle konfirmasi lolos; labelnya tetap kandidat edge yang sedang diuji paper.</p></div>';
+        'sesudah candle konfirmasi lolos; labelnya tetap ' +
+        (state.symbol === 'BTCUSD'
+          ? 'aturan dari emas, belum teruji di BTC, uji paper'
+          : 'kandidat edge yang sedang diuji paper') + '.</p></div>';
       if (a.deep) {
         return head + analysisSectionsHtml(a.deep.sections) + foot;
       }
@@ -5945,7 +6916,8 @@
       // Sinyal terfilter M5 tampil di kartu ANALISA AI, terpisah tegas
       // dari kartu ZONA BR1/BR2 di atasnya (tidak dicampur zona).
       if (a.filteredPlan && a.filteredPlan.sentence) {
-        sections.unshift({ kind: 'filtered', title: FILTERED_PLAN_LABEL,
+        sections.unshift({ kind: 'filtered',
+          title: a.filteredPlan.label || FILTERED_PLAN_LABEL,
           items: [a.filteredPlan.sentence] });
       }
       return head + '<p class="maa-narr-head">' + esc(headline) + '</p>' +
@@ -5999,6 +6971,61 @@
         '<p>Harmonic hanya area reaksi, bukan jaminan pantulan.</p></div>';
     }
 
+
+    /* v25 (tampilan Claude, sumber jujur v24): baris sumber zona.
+       Live hanya dashboard/EA — chart tidak pernah hitung lokal saat
+       EA offline; demo disebut demo historis. */
+    function zoneSourceHtml(z) {
+      if (!z) return '';
+      if (z.source === 'dashboard') {
+        var age = isNum(z.updatedAt) ? Math.max(0, Math.round((Date.now() - z.updatedAt) / 1000)) : null;
+        return '<p class="maa-zsrc is-ea">Sumber zona: <b>EA MT5 via dashboard</b> (TF ' + esc(z.tf || state.tf) + ', sama persis dengan kartu Live Zones)' +
+          (age != null ? ' • diperbarui ' + age + ' dtk lalu' : '') + '.</p>';
+      }
+      return '<p class="maa-zsrc">Sumber zona: <b>demo historis</b> (TF ' + esc(z.tf || state.tf) +
+        ') — bukan zona live EA.</p>';
+    }
+
+    /* v25 kartu sinyal plan terfilter gaya Claude, level dari mesin
+       v24 yang sudah berjangkar bar keputusan (decisionT) — tanpa
+       route/endpoint publik baru. Hanya waiting/active yang jadi
+       kartu; selesai/batal tetap kalimat di section terfilter. */
+    function planSignalCardHtml(a) {
+      var fp = a && a.filteredPlan;
+      var sig = fp && (fp.signal || a.filteredSignal);
+      if (!fp || !sig || (sig.state !== 'waiting' && sig.state !== 'active')) return '';
+      var buy = sig.direction === 'BUY', open = sig.state === 'active';
+      var entryRef = open ? sig.entry : sig.planPrice;
+      var rr = (isNum(entryRef) && isNum(sig.target) && isNum(sig.invalidation) &&
+        Math.abs(entryRef - sig.invalidation) > 0)
+        ? Math.abs(sig.target - entryRef) / Math.abs(entryRef - sig.invalidation) : null;
+      var rows = [
+        ['Entry', open ? fmt(sig.entry) + ' (' + fmtWibTime(sig.entryT) + ')'
+          : 'di close candle konfirmasi (acuan ' + fmt(sig.planPrice) + ')'],
+        ['Stop = invalidasi', fmt(sig.invalidation)],
+        ['Target ' + (sig.targetLabel || fp.targetLabel || '1,5R'), fmt(sig.target)],
+        ['R:R' + (open ? ' aktual' : ' acuan'), rr != null ? rr.toFixed(2) : '—'],
+        ['Dibentuk (bar keputusan)', fmtWibTime(sig.decisionT)]
+      ];
+      return '<div class="maa-card maa-trade ' + (buy ? 'is-buy' : 'is-sell') + '">' +
+        '<div class="maa-trade-head"><span class="maa-bias">' + esc(sig.direction) + '</span>' +
+        '<strong>SINYAL PLAN TERFILTER • ' + esc(state.symbol) + ' ' +
+        esc(sig.tf || state.tf) + '</strong>' +
+        '<span class="maa-score">' + (open ? 'ENTRI AKTIF' : 'MENUNGGU KONFIRMASI') + '</span></div>' +
+        '<ul class="maa-candidates">' + rows.map(function (r) {
+          return '<li><span>' + esc(r[0]) + '</span><span>' + esc(r[1]) + '</span></li>';
+        }).join('') + '</ul>' +
+        '<p>' + (state.symbol === 'BTCUSD'
+          ? 'Aturan dari emas, belum teruji di BTC, uji paper — bukan edge terbukti di BTC.'
+          : 'Kandidat edge, sedang diuji paper — bukan edge terbukti.') +
+        ' Keluar sesuai plan: ' +
+        (buy ? 'sentuh di bawah ' : 'sentuh di atas ') + '<b>' + fmt(sig.invalidation) +
+        '</b> (invalidasi) = stop; target <b>' + fmt(sig.target) + '</b> kena = selesai; timeout 96 bar. ' +
+        (open ? '' : 'Batal bila target/invalidasi tersentuh sebelum konfirmasi (maks ' +
+          (sig.confirmWaitBars || 3) + ' bar). ') +
+        'Level berjangkar bar keputusan, tidak ikut candle baru.</p></div>';
+    }
+
     function renderPanel() {
       if (!state.analysisRequested) { renderPlainPanel(); return; }
       // Analisa TF lain tidak pernah dirender di chart TF aktif.
@@ -6009,7 +7036,7 @@
           esc(a && a.error ? a.error : 'Data candle belum tersedia.') + '</p></div>';
         return;
       }
-      var html = closeNoteHtml(a);
+      var html = planSignalCardHtml(a) + closeNoteHtml(a);
       var sig = a.zonaSignal;
       /* Kartu ZONA BR1/BR2 — satu-satunya bagian yang bicara zona dan
          sinyal: bias, batas, status, jarak harga, WAIT/sinyal + skor
@@ -6023,7 +7050,8 @@
       } else {
       html += '<div class="maa-card maa-zona-card ' +
         (t ? (t.bias === 'BUY' ? 'is-buy' : 'is-sell') : 'maa-wait') + '">' +
-        '<div class="maa-trade-head"><strong>ZONA BR1/BR2 • ' + esc(state.tf) + '</strong>' +
+        '<div class="maa-trade-head"><strong>ZONA BR1/BR2 • ' +
+        esc(state.symbol) + ' ' + esc(state.tf) + '</strong>' +
         '<span class="maa-score">' +
         (t ? t.bias + ' • Skor sinyal <span class="maa-count" data-count="' + t.score + '">' + t.score + '</span>/100'
            : 'WAIT') + '</span></div>';
@@ -6032,10 +7060,9 @@
           ': <b>' + esc(z.biasLabel) + '</b> • Arah zona: <b>' +
           (z.bias === 1 ? 'BUY' : z.bias === -1 ? 'SELL' : 'netral') +
           '</b> • close terakhir <b>' + fmt(a.price) + '</b></p>' +
-          (z.source === 'demo'
-            ? '<p class="maa-zona-note">Zona demo dari data demo historis.</p>' : '');
-      } else if (state.zonaStatus && state.zonaStatus.reason) {
-        html += '<p>' + esc(state.zonaStatus.reason) + '</p>';
+          zoneSourceHtml(z);
+      } else if (!z) {
+        html += '<p>' + esc(zonaUnavailableText()) + '</p>';
       }
       if (zoneRows.length) {
         html += '<ul class="maa-candidates">' + zoneRows.map(function (r) {
@@ -6361,10 +7388,12 @@
         lastRefreshAt = Date.now();
         var refreshSeq = state.loadSeq;
         var refreshTf = state.tf;
+        var refreshSymbol = state.symbol;
         Promise.all([loadCandles(refreshTf, refreshSeq, true),
           loadDashboardZona(refreshTf)]).then(function (pair) {
           refreshing = false;
-          if (refreshSeq !== state.loadSeq || refreshTf !== state.tf) return;
+          if (refreshSeq !== state.loadSeq || refreshTf !== state.tf ||
+              refreshSymbol !== state.symbol) return;
           applyRefreshedCandles(pair[0], refreshTf, pair[1]);
         }, function () { refreshing = false; });
       };
@@ -6380,6 +7409,8 @@
 
     return {
       setTf: setTf,
+      setSymbol: setSymbol,
+      getSymbol: function () { return state.symbol; },
       analyze: function () { return runAnalysis(true, true); },
       /* Perbarui candle chart TF aktif (dipakai simulasi candle berjalan
          di demo): analisa hanya dihitung ulang bila candle close baru. */
@@ -6433,6 +7464,7 @@
     applyMainPlanStatus: applyMainPlanStatus,
     applyFilteredPlanStatus: applyFilteredPlanStatus,
     refreshPlanStatuses: refreshPlanStatuses,
+    planLevelLines: planLevelLines,
     makePlanLock: makePlanLock,
     findPlanOrigin: findPlanOrigin,
     annotateFilteredPlanOrigin: annotateFilteredPlanOrigin,
@@ -6441,12 +7473,22 @@
     refreshLockedPlan: refreshLockedPlan,
     PLAN_LOCK_TIMEOUT_BARS: PLAN_LOCK_TIMEOUT_BARS,
     zonaFromDashboard: zonaFromDashboard,
+    SUPPORTED_SYMBOLS: SUPPORTED_SYMBOLS,
+    normalizeSymbol: normalizeSymbol,
+    isSupportedSymbol: isSupportedSymbol,
+    BTC_UNTESTED_NOTE: BTC_UNTESTED_NOTE,
+    filteredPlanLabel: filteredPlanLabel,
+    filteredSignalLabel: filteredSignalLabel,
     FILTERED_SIGNAL_LABEL: FILTERED_SIGNAL_LABEL,
     isConfirmationCandle: isConfirmationCandle,
     FILTERED_PLAN_LABEL: FILTERED_PLAN_LABEL,
     pullbackFib: pullbackFib,
     SIGNAL_SCORE_THRESHOLD: SIGNAL_SCORE_THRESHOLD,
-    zonaStatusLabel: zonaStatusLabel
+    zonaStatusLabel: zonaStatusLabel,
+    augmentDeepReport: augmentDeepReport, gradeFromLedger: gradeFromLedger,
+    buildTopDown: buildTopDown, buildLevelMap: buildLevelMap,
+    elliottBreached: elliottBreached, elliottInvalidSide: elliottInvalidSide,
+    marketSession: marketSession, newsContext: newsContext
   };
   global.MATARY_AI_ANALYST = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

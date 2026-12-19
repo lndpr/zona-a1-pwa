@@ -1,5 +1,5 @@
 /* ZONA A1 PWA Service Worker — preserves existing Worker Web Push flow. */
-const CACHE_VERSION = "zona-a1-pwa-v24";
+const CACHE_VERSION = "zona-a1-pwa-v29";
 const APP_SHELL = [
   "/",
   "/index.html",

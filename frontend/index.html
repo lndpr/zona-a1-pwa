@@ -1766,11 +1766,10 @@ img,iframe,video,canvas,svg{max-width:100%}
    <p>Blok rejection BR1 dan BR2 per timeframe, dikirim langsung dari EA MetaTrader 5.</p>
   </div>
   <div class="a1-zones-controls">
+   <!-- v27: hanya XAUUSD/BTCUSD (whitelist Worker; simbol lain 400).
+        Poll zona gabungan hanya simbol aktif ini, tidak dua sekaligus. -->
    <select id="a1ZoneSymbol" aria-label="Pilih symbol">
-    <option value="XAUUSD">XAUUSD</option><option value="XAUUSDm">XAUUSDm</option><option value="EURUSD">EURUSD</option>
-    <option value="GBPUSD">GBPUSD</option><option value="USDJPY">USDJPY</option>
-    <option value="AUDUSD">AUDUSD</option><option value="USDCAD">USDCAD</option>
-    <option value="NZDUSD">NZDUSD</option><option value="USDCHF">USDCHF</option>
+    <option value="XAUUSD">XAUUSD</option><option value="BTCUSD">BTCUSD</option>
    </select>
    <button type="button" id="a1ZoneRefresh"><i class="fa-solid fa-rotate"></i> REFRESH</button>
    <button type="button" id="a1ZoneAlertBtn" class="a1-za-btn on" aria-pressed="true" title="Alert saat harga masuk blok BR1/BR2 (popup + suara)"><i class="fa-solid fa-bell"></i> ALERT ON</button>
@@ -1961,8 +1960,9 @@ window.A1ZonesLatest=null;
 (function () {
   var mountEl = document.getElementById('matary-ai-analyst');
   if (!mountEl || !window.MATARY_AI_ANALYST) return;
-  window.MATARY_AI_ANALYST.mount(mountEl, {
+  var analystApi = window.MATARY_AI_ANALYST.mount(mountEl, {
     symbol: 'XAUUSD',
+    symbols: ['XAUUSD', 'BTCUSD'],
     tf: 'M30',
     /* Endpoint candle live: GET /api/candles di Worker (diisi EA
        MataryCandleFeeder). Selama endpoint belum ter-deploy/kosong/gagal,
@@ -1975,6 +1975,16 @@ window.A1ZonesLatest=null;
     demoH4: window.MATARY_AI_DEMO_H4 || [],
     demoD1: window.MATARY_AI_DEMO_D1 || [],
     sourceLabel: 'DATA DEMO HISTORIS XAUUSD 11 Jul 2026 00:30 – 23 Jul 2026 00:25 WIB (H4/D1 s.d. 24 Nov 2026 UTC) — bukan harga live.'
+    /* Demo lama hanya XAUUSD: BTCUSD tanpa candle live tampil kosong
+       jujur (EA feeder chart BTCUSD belum mengirim), tidak memakai
+       candle emas. Zona BTC M1/M5 hanya dari EA zona chart BTCUSD. */
+  });
+  window.A1AnalystApi = analystApi;
+  window.A1AnalystSymbol = 'XAUUSD';
+  // Dashboard zona mengganti simbol -> Analis AI ikut (satu simbol
+  // aktif; poll zona gabungan tidak pernah poll dua simbol).
+  document.addEventListener('a1:zone-symbol', function (ev) {
+    if (ev.detail && ev.detail.symbol) analystApi.setSymbol(ev.detail.symbol);
   });
 })();
 </script>
@@ -2043,10 +2053,10 @@ window.A1ZonesLatest=null;
 
    <section class="card a1-pp-card reveal" id="a1PlanPaperCard">
     <div class="section-head" style="margin-top:0">
-      <h3>Statistik Plan Terfilter (Paper)</h3>
+      <h3 id="a1PlanPaperTitle">Statistik Plan Terfilter (Paper) — XAUUSD</h3>
       <span class="section-tag">PAPER • R</span>
     </div>
-    <p class="a1-pp-sub">Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
+    <p class="a1-pp-sub" id="a1PlanPaperSub">Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
     <div id="a1PlanPaperBody"><div class="a1-pp-empty">Memuat statistik paper…</div></div>
    </section>
 
@@ -2894,23 +2904,46 @@ async function loadTradeCalendar(){
 /* Statistik paper plan terfilter: panel TERPISAH di Trade Performance.
    Satuan R saja; tidak masuk kalender/equity P/L asli. Gagal fetch
    hanya mengosongkan panel ini, Trade Performance tetap jalan. */
+/* Statistik paper per simbol aktif Analis AI (v27): XAUUSD/BTCUSD
+   terpisah, tidak dicampur. Cache 5 menit per simbol. BTC berlabel
+   aturan dari emas, belum teruji di BTC, uji paper + asumsi biaya
+   spread $15 (R sesudah biaya itu). */
+let a1PlanPaperSymbol="XAUUSD";
+document.addEventListener("a1:analyst-symbol",function(ev){
+ const sym=ev.detail&&ev.detail.symbol;
+ if(sym&&(sym==="XAUUSD"||sym==="BTCUSD")&&sym!==a1PlanPaperSymbol){
+  a1PlanPaperSymbol=sym;loadPlanPaperStats();
+ }
+});
 async function loadPlanPaperStats(){
  const body=document.getElementById("a1PlanPaperBody"); if(!body)return;
- /* v21 hemat: statistik paper cukup 1x/5 menit (paper dievaluasi cron
-    tiap menit, angka panel tidak perlu segar per menit). */
- if(Date.now()-(loadPlanPaperStats._at||0)<300000)return;
- loadPlanPaperStats._at=Date.now();
+ const symbol=a1PlanPaperSymbol;
+ const title=document.getElementById("a1PlanPaperTitle");
+ const sub=document.getElementById("a1PlanPaperSub");
+ if(title)title.textContent="Statistik Plan Terfilter (Paper) — "+symbol;
+ if(sub)sub.textContent=symbol==="BTCUSD"
+  ?"BTCUSD: aturan dari emas, belum teruji di BTC, uji paper — hasil paper sesudah asumsi biaya spread BTC, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve."
+  :"Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.";
+ /* v21 hemat: statistik paper cukup 1x/5 menit per simbol. */
+ loadPlanPaperStats._cache=loadPlanPaperStats._cache||{};
+ const cached=loadPlanPaperStats._cache[symbol];
  let d=null;
- try{
-  const r=await fetch(`${API_BASE}/api/plan-paper/public-stats`);
-  if(!r.ok)throw new Error("HTTP "+r.status);
-  d=await r.json();
-  if(!d||d.ok!==true||!d.per_tf||!d.total)throw new Error("format tidak dikenal");
- }catch(e){
-  console.warn("Plan paper stats load error",e);
-  body.innerHTML='<div class="a1-pp-empty">Statistik plan terfilter belum tersedia.</div>';
-  return;
+ if(cached&&Date.now()-cached.at<300000){d=cached.data;}
+ else{
+  try{
+   const r=await fetch(`${API_BASE}/api/plan-paper/public-stats?symbol=${encodeURIComponent(symbol)}`);
+   if(!r.ok)throw new Error("HTTP "+r.status);
+   d=await r.json();
+   if(!d||d.ok!==true||!d.per_tf||!d.total)throw new Error("format tidak dikenal");
+   loadPlanPaperStats._cache[symbol]={at:Date.now(),data:d};
+  }catch(e){
+   console.warn("Plan paper stats load error",e);
+   if(symbol===a1PlanPaperSymbol)
+    body.innerHTML='<div class="a1-pp-empty">Statistik plan terfilter '+symbol+' belum tersedia.</div>';
+   return;
+  }
  }
+ if(symbol!==a1PlanPaperSymbol)return; // simbol sudah berganti
  const fmtR=(v,dec)=>v==null||!isFinite(Number(v))?"—":(Number(v)>0?"+":"")+Number(v).toFixed(dec==null?2:dec)+"R";
  const fmtPf=v=>v==null||!isFinite(Number(v))?"—":Number(v).toFixed(2);
  const fmtWr=v=>v==null||!isFinite(Number(v))?"—":Number(v).toFixed(1)+"%";
@@ -2933,7 +2966,7 @@ async function loadPlanPaperStats(){
   </div>`;
  };
  if(!d.total.n){
-  body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup — pencatatan paper baru dimulai.</div>'
+  body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup '+symbol+' — pencatatan paper '+(symbol==="BTCUSD"?"BTC baru dimulai (aturan dari emas, belum teruji di BTC, uji paper).":"baru dimulai.")+'</div>'
    +`<div class="a1-pp-status">M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
   return;
  }
@@ -2945,9 +2978,8 @@ async function loadPlanPaperStats(){
   +row("H4",d.per_tf.H4||{})
   +row("TOTAL",d.total,true)
   +'</div>'
-  +`<div class="a1-pp-status">Status aktif — M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
+  +`<div class="a1-pp-status">Status aktif ${symbol} — M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
 }
-
 async function loadEquityCurve(year,month){
  const chart=document.getElementById("a1EqChart"); if(!chart)return;
  const $=id=>document.getElementById(id);
@@ -4185,7 +4217,18 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
    document.dispatchEvent(new CustomEvent("a1:zones",{detail:window.A1ZonesLatest}));
   }catch(err){connection.className="a1-zone-connection offline";connection.innerHTML="<i></i> API ERROR";updated.textContent="Tidak dapat mengambil data zona";content.innerHTML='<div class="a1-zones-empty"><i class="fa-solid fa-triangle-exclamation"></i><b>Koneksi zona gagal</b><span>'+esc(err.message||"Periksa Worker API.")+'</span></div>';$("a1KpiTf").textContent=$("a1KpiBuy").textContent=$("a1KpiSell").textContent=$("a1KpiFresh").textContent="—";}
  }
- symbolEl.addEventListener("change",load);refresh&&refresh.addEventListener("click",load);load();A1Poll(load,30000);
+ symbolEl.addEventListener("change",function(){
+  load();
+  document.dispatchEvent(new CustomEvent("a1:zone-symbol",{detail:{symbol:symbolEl.value}}));
+ });
+ /* v27 satu simbol aktif: Analis AI ganti simbol -> selector dashboard
+    ikut dan poll gabungan pindah ke simbol itu saja (tidak poll dua
+    simbol sekaligus). Alert toast/push tetap XAUUSD saja. */
+ document.addEventListener("a1:analyst-symbol",function(ev){
+  var sym=ev.detail&&ev.detail.symbol;
+  if(sym&&symbolEl.value!==sym){symbolEl.value=sym;load();}
+ });
+ refresh&&refresh.addEventListener("click",load);load();A1Poll(load,30000);
 })();
 </script>
 

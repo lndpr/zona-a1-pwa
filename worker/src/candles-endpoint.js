@@ -6,6 +6,10 @@
 //   2) di fetch router, sebelum 404:
 //        if (url.pathname === '/api/candles') return handleCandles(request, env);
 //
+// Simbol (v27): whitelist HANYA XAUUSD + BTCUSD. Suffix broker
+// dinormalisasi (BTCUSDm/BTCUSDc/BTCUSD.pro -> BTCUSD, XAUUSDm ->
+// XAUUSD) di GET dan POST; simbol lain = 400. Data D1 terpisah per
+// simbol (PK symbol+tf+t).
 // Kontrak:
 //   GET  /api/candles?symbol=XAUUSD&tf=M30&limit=240   (publik, tanpa key)
 //        -> { ok, symbol, tf, count, updated_at, age_sec, stale,
@@ -96,7 +100,11 @@ export function normalizeSymbol(raw) {
   return s;
 }
 
-const validSymbol = (s) => /^[A-Z0-9]{3,12}$/.test(s);
+export const SUPPORTED_SYMBOLS = ['XAUUSD', 'BTCUSD'];
+export const isSupportedSymbol = (s) => SUPPORTED_SYMBOLS.includes(s);
+const validSymbol = isSupportedSymbol;
+const SYMBOL_ERROR =
+  'symbol tidak didukung (hanya XAUUSD/BTCUSD; suffix m/c/.pro dinormalisasi)';
 
 // Perbandingan key constant-time (tidak bocor lewat timing).
 function safeEqual(a, b) {
@@ -218,7 +226,7 @@ export async function handleCandles(request, env) {
   if (request.method === 'GET') {
     const url = new URL(request.url);
     const symbol = normalizeSymbol(url.searchParams.get('symbol') || 'XAUUSD');
-    if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+    if (!validSymbol(symbol)) return json({ ok: false, error: SYMBOL_ERROR }, 400);
     const tf = String(url.searchParams.get('tf') || 'M30').toUpperCase();
     if (!TF_MS[tf]) {
       return json({ ok: false, error: 'tf tidak didukung (pakai M1/M5/M15/M30/H1/H4/D1)' }, 400);
@@ -312,7 +320,7 @@ export async function handleCandles(request, env) {
   }
 
   const symbol = normalizeSymbol(body && body.symbol);
-  if (!validSymbol(symbol)) return json({ ok: false, error: 'invalid symbol' }, 400);
+  if (!validSymbol(symbol)) return json({ ok: false, error: SYMBOL_ERROR }, 400);
 
   // v21 hemat request: satu POST boleh membawa semua timeframe sekaligus
   //   { symbol, batches: [{ tf, candles: [...] }, ...] }

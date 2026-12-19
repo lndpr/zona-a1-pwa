@@ -26,8 +26,27 @@
 //   di backtest, gagal spread $0,70).
 // - Konfirmasi: body >=50% range, close searah melewati close
 //   sebelumnya; batal bila target/invalidasi tersentuh duluan.
-// - Satu paper aktif per TF, timeout 96 bar, biaya spread $0,35 dalam R,
-//   bar menyentuh dua level = kalah (invalidasi dihitung duluan).
+// - Satu paper aktif per simbol+TF, timeout 96 bar, bar menyentuh
+//   dua level = kalah (invalidasi dihitung duluan).
+//
+// v27 BTCUSD (19 Des 2026): paper diproses untuk XAUUSD DAN BTCUSD
+// pada batas TF yang sama, aturan kandidat PERSIS sama. Aturan itu
+// hasil backtest EMAS — belum teruji di BTC; label statistik BTC
+// wajib menyebutnya. Biaya spread dalam R per simbol:
+//   XAUUSD $0,35 (asumsi backtest emas, tidak berubah).
+//   BTCUSD $15 ASUMSI biaya (bukan data spread broker terukur):
+//   dipilih sebagai estimasi wajar spread BTCUSD retail (orde
+//   belasan dolar, jauh di atas $0,35 emas) agar R BTC tidak
+//   terlihat lebih bagus dari kenyataan. Statistik BTC = R sesudah
+//   biaya asumsi $15 ini; ganti konstanta COST_BY_SYMBOL bila user
+//   memberi angka spread BTC brokernya, lalu label ikut berubah.
+// Estimasi D1 rows read dua simbol: per simbol ~378 rb/hari
+// (M5 860x288 + M15 860x96 + M30 610x48 + H1 360x24 + H4 1.600x6),
+// dua simbol ~756 rb/hari; + TickWatcher ~107 rb + cron push
+// ~1,5 rb + frontend per jam-tab ~1 rb = total tetap server
+// ~0,87 jt/hari, jauh di bawah limit gratis 5 jt/hari. BTC jalan
+// 24/7 tidak menambah di luar hitungan ini (interval TF sudah
+// dihitung 24 jam penuh).
 // Mesin analisa: ai-analyst-engine.js (salinan frontend/js/ai-analyst.js,
 // satu sumber kebenaran — lihat header file itu).
 //
@@ -42,7 +61,28 @@
 import './ai-analyst-engine.js';
 
 const DB_BINDING = 'DB';
-const SYMBOL = 'XAUUSD';
+export const PAPER_SYMBOLS = ['XAUUSD', 'BTCUSD'];
+const SYMBOL = 'XAUUSD'; // default kompatibel mundur (tanpa ?symbol=)
+// Asumsi biaya spread per simbol (lihat header): BTC $15 = asumsi,
+// bukan data terukur; statistik R BTC sesudah biaya ini.
+export const COST_BY_SYMBOL = { XAUUSD: 0.35, BTCUSD: 15 };
+export function normalizePaperSymbol(raw) {
+  let sym = String(raw || '').trim().toUpperCase();
+  if (sym.includes('.')) sym = sym.split('.')[0];
+  const m = sym.match(/^([A-Z0-9]{6})[MC]$/);
+  if (m) sym = m[1];
+  return sym;
+}
+// null = parameter tidak ada (default XAUUSD); simbol tak didukung
+// dikembalikan apa adanya agar handler menjawab 400.
+function symbolParam(request) {
+  const raw = new URL(request.url).searchParams.get('symbol');
+  if (raw == null || raw === '') return SYMBOL;
+  const sym = normalizePaperSymbol(raw);
+  return PAPER_SYMBOLS.includes(sym) ? sym : null;
+}
+const SYMBOL_ERROR =
+  'symbol tidak didukung (hanya XAUUSD/BTCUSD; suffix m/c/.pro dinormalisasi)';
 const TFS = ['M5', 'M15', 'M30', 'H1', 'H4'];
 const TF_MS = {
   M5: 5 * 60 * 1000, M15: 15 * 60 * 1000, M30: 30 * 60 * 1000,
@@ -60,7 +100,7 @@ const HIGHER = {
 const CONFIRM_WAIT_BY_TF = { M5: 6, M15: 3, M30: 3, H1: 3, H4: 3 };
 const WINDOW = 240;
 const TIMEOUT_BARS = 96;
-const COST = 0.35;
+const COST = COST_BY_SYMBOL.XAUUSD; // kompat: biaya emas
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -166,13 +206,13 @@ const MAIN_BARS = 360;
 const CONTEXT_BARS = 250;
 const H1_FOR_H4_BARS = 1600; // 360 bar H4 = 1.440 H1 + konteks D1
 
-async function fetchCandles(db, tf, limit = MAIN_BARS) {
+async function fetchCandles(db, symbol, tf, limit = MAIN_BARS) {
   const { results } = await db
     .prepare(
       'SELECT t, o, h, l, c FROM candles WHERE symbol = ?1 AND tf = ?2 ' +
         'ORDER BY t DESC LIMIT ?3'
     )
-    .bind(SYMBOL, tf, limit)
+    .bind(symbol, tf, limit)
     .all();
   return (results || []).slice().reverse()
     .map((r) => ({ t: r.t, o: r.o, h: r.h, l: r.l, c: r.c }));
@@ -210,17 +250,17 @@ function higherWindow(bars, minutes, decisionClose) {
   return bars.slice(Math.max(0, lo - WINDOW), lo);
 }
 
-async function getState(db, tf) {
+async function getState(db, symbol, tf) {
   return db
     .prepare(
       'SELECT last_processed_t FROM plan_paper_state ' +
         'WHERE symbol = ?1 AND tf = ?2'
     )
-    .bind(SYMBOL, tf)
+    .bind(symbol, tf)
     .first();
 }
 
-async function setState(db, tf, lastProcessedT, now) {
+async function setState(db, symbol, tf, lastProcessedT, now) {
   await db
     .prepare(
       'INSERT INTO plan_paper_state (symbol, tf, last_processed_t, updated_at) ' +
@@ -228,20 +268,20 @@ async function setState(db, tf, lastProcessedT, now) {
         'last_processed_t = excluded.last_processed_t, ' +
         'updated_at = excluded.updated_at'
     )
-    .bind(SYMBOL, tf, lastProcessedT, now)
+    .bind(symbol, tf, lastProcessedT, now)
     .run();
 }
 
-async function getActive(db, tf) {
+async function getActive(db, symbol, tf) {
   return db
     .prepare(
-      'SELECT id, tf, decision_t, direction, status, target, ' +
+      'SELECT id, symbol, tf, decision_t, direction, status, target, ' +
         'invalidation, entry_t, entry_price FROM plan_paper ' +
         'WHERE symbol = ?1 AND tf = ?2 ' +
         "AND status IN ('WAITING_CONFIRM', 'OPEN') " +
         'ORDER BY decision_t ASC LIMIT 1'
     )
-    .bind(SYMBOL, tf)
+    .bind(symbol, tf)
     .first();
 }
 
@@ -262,6 +302,7 @@ async function updateRow(db, id, fields, now) {
    dikonsumsi (keputusan berikutnya harus sesudah bar ini), persis
    lompatan indeks backtest (resume = exitIdx + 1). */
 async function advanceActive(db, row, bars, now) {
+  const cost = COST_BY_SYMBOL[normalizePaperSymbol(row.symbol)] ?? COST;
   const A = analyst();
   const buy = row.direction === 'BUY';
   const idxByT = new Map(bars.map((b, i) => [b.t, i]));
@@ -333,7 +374,7 @@ async function advanceActive(db, row, bars, now) {
       await updateRow(db, row.id, {
         status: 'CLOSED', outcome, exit_t: b.t,
         exit_price: hitInv ? row.invalidation : row.target,
-        gross_r: grossR, net_r: grossR - COST / risk,
+        gross_r: grossR, net_r: grossR - cost / risk,
       }, now);
       return { done: true, cursorT: b.t };
     }
@@ -341,7 +382,7 @@ async function advanceActive(db, row, bars, now) {
       const grossR = (buy ? b.c - entryPrice : entryPrice - b.c) / risk;
       await updateRow(db, row.id, {
         status: 'CLOSED', outcome: 'TIMEOUT', exit_t: b.t,
-        exit_price: b.c, gross_r: grossR, net_r: grossR - COST / risk,
+        exit_price: b.c, gross_r: grossR, net_r: grossR - cost / risk,
       }, now);
       return { done: true, cursorT: b.t };
     }
@@ -349,44 +390,46 @@ async function advanceActive(db, row, bars, now) {
   return { done: false, cursorT: row.decision_t };
 }
 
-async function processTf(db, tf, now) {
+async function processTf(db, symbol, tf, now) {
   const dur = TF_MS[tf];
   // H4 di-resample dari H1 (EA tidak mengirim H4); v22 ambil 1.600
   // candle H1 = 400 bar H4 (jendela 240 + timeout 96 + margin) dan
   // ~66 bar D1 untuk konteks. H1 memakai jendela utama 360.
   const needH1 = tf === 'H1' || tf === 'H4';
   const h1 = needH1
-    ? await fetchCandles(db, 'H1', tf === 'H4' ? H1_FOR_H4_BARS : MAIN_BARS)
+    ? await fetchCandles(db, symbol, 'H1', tf === 'H4' ? H1_FOR_H4_BARS : MAIN_BARS)
     : null;
-  const all = tf === 'H4' ? resample(h1, 240) : await fetchCandles(db, tf);
+  // H1 memakai fetch yang sama (hemat D1, tidak baca dua kali).
+  const all = tf === 'H4' ? resample(h1, 240)
+    : tf === 'H1' ? h1 : await fetchCandles(db, symbol, tf);
   const bars = all.filter((b) => b.t + dur <= now); // hanya bar close
-  if (bars.length < WINDOW) return { tf, skipped: 'candle kurang' };
+  if (bars.length < WINDOW) return { symbol, tf, skipped: 'candle kurang' };
 
   const higherBarsByTf = {};
   for (const h of HIGHER[tf]) {
     higherBarsByTf[h.tf] = h.tf === 'H4' ? resample(h1, 240)
       : h.tf === 'D1' ? resample(h1, 1440)
-      : await fetchCandles(db, h.tf, CONTEXT_BARS);
+      : await fetchCandles(db, symbol, h.tf, CONTEXT_BARS);
   }
 
-  const state = await getState(db, tf);
+  const state = await getState(db, symbol, tf);
   let cursor;
   if (!state) {
     // Mulai dari bar close terakhir saja; jangan backfill riwayat.
     cursor = bars.length >= 2 ? bars[bars.length - 2].t : 0;
-    await setState(db, tf, cursor, now);
+    await setState(db, symbol, tf, cursor, now);
   } else {
     cursor = state.last_processed_t;
   }
 
   let created = 0;
   for (let guard = 0; guard < 200; guard++) {
-    const active = await getActive(db, tf);
+    const active = await getActive(db, symbol, tf);
     if (active) {
       const adv = await advanceActive(db, active, bars, now);
       if (!adv.done) break;
       cursor = Math.max(cursor, adv.cursorT);
-      await setState(db, tf, cursor, now);
+      await setState(db, symbol, tf, cursor, now);
       continue;
     }
     const idx = bars.findIndex((b) => b.t > cursor);
@@ -394,7 +437,7 @@ async function processTf(db, tf, now) {
     const bar = bars[idx];
     if (idx < WINDOW - 1) {
       cursor = bar.t;
-      await setState(db, tf, cursor, now);
+      await setState(db, symbol, tf, cursor, now);
       continue;
     }
     const decisionClose = bar.t + dur;
@@ -405,13 +448,13 @@ async function processTf(db, tf, now) {
     }
     const win = bars.slice(idx - WINDOW + 1, idx + 1);
     const res = analyst().analyze(win, {
-      tf, zona: null, higherCandles, decisionClose,
+      symbol, tf, zona: null, higherCandles, decisionClose,
       skipFilteredSignal: true,
     });
     const fp = res && res.filteredPlan;
     if (!fp || !fp.eligible) {
       cursor = bar.t;
-      await setState(db, tf, cursor, now);
+      await setState(db, symbol, tf, cursor, now);
       continue;
     }
     await db
@@ -421,17 +464,17 @@ async function processTf(db, tf, now) {
           'invalidation, swing_invalidation, atr, created_at, updated_at) ' +
           'VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)'
       )
-      .bind(SYMBOL, tf, bar.t, decisionClose, fp.direction,
+      .bind(symbol, tf, bar.t, decisionClose, fp.direction,
         'WAITING_CONFIRM', fp.planPrice, fp.target, fp.invalidation,
         fp.swingInvalidation, res.atr, now, now)
       .run();
     created++;
     cursor = bar.t;
-    await setState(db, tf, cursor, now);
+    await setState(db, symbol, tf, cursor, now);
     // Loop berikutnya memajukan paper yang baru dibuat bila bar
     // konfirmasi sudah tersedia (catch-up sesudah cron tertinggal).
   }
-  return { tf, created, cursor };
+  return { symbol, tf, created, cursor };
 }
 
 /* TF yang jatuh tempo diproses pada menit ini: 1 menit sesudah batas
@@ -453,11 +496,16 @@ export async function runPlanPaper(env, nowMs) {
   if (!due.length) return [];
   await ensurePlanPaperTables(db);
   const out = [];
-  for (const tf of due) out.push(await processTf(db, tf, now));
+  // Kedua simbol pada batas TF yang sama; state/paper terpisah per
+  // simbol+TF di D1 (UNIQUE(symbol,tf,decision_t)).
+  for (const symbol of PAPER_SYMBOLS) {
+    for (const tf of due) out.push(await processTf(db, symbol, tf, now));
+  }
   return out;
 }
 
-export function computePlanPaperStats(rows) {
+export function computePlanPaperStats(rows, symbol) {
+  const sym = normalizePaperSymbol(symbol || SYMBOL);
   function summarize(list) {
     const closed = list.filter((r) => r.status === 'CLOSED');
     const rs = closed.map((r) => r.net_r).filter((v) => Number.isFinite(v));
@@ -489,7 +537,9 @@ export function computePlanPaperStats(rows) {
   const sorted = (rows || []).slice()
     .sort((a, b) => a.decision_t - b.decision_t);
   return {
-    label: 'Plan terfilter — kandidat edge, sedang diuji paper',
+    label: sym === 'BTCUSD'
+      ? 'Plan terfilter BTCUSD — aturan dari emas, belum teruji di BTC, uji paper'
+      : 'Plan terfilter — kandidat edge, sedang diuji paper',
     total: summarize(sorted),
     per_tf: {
       M5: summarize(sorted.filter((r) => r.tf === 'M5')),
@@ -518,6 +568,8 @@ export async function handlePlanPaperStats(request, env) {
       safeEqual(adminKey, env.ADMIN_SECRET)));
   if (!authorized) return json({ ok: false, error: 'unauthorized' }, 401);
 
+  const symbol = symbolParam(request);
+  if (!symbol) return json({ ok: false, error: SYMBOL_ERROR }, 400);
   const db = env[DB_BINDING];
   if (!db) return json({ ok: false, error: 'D1 binding not found' }, 500);
   await ensurePlanPaperTables(db);
@@ -526,16 +578,19 @@ export async function handlePlanPaperStats(request, env) {
       'SELECT tf, decision_t, status, outcome, net_r FROM plan_paper ' +
         'WHERE symbol = ?1 ORDER BY decision_t ASC'
     )
-    .bind(SYMBOL)
+    .bind(symbol)
     .all();
-  return json({ ok: true, symbol: SYMBOL, ...computePlanPaperStats(results || []) });
+  return json({ ok: true, symbol,
+    cost_assumption_usd: COST_BY_SYMBOL[symbol],
+    ...computePlanPaperStats(results || [], symbol) });
 }
 
 /* Agregat publik untuk panel Statistik Plan Terfilter (Paper).
    Hanya angka agregat satuan R — tanpa detail trade, level, atau
    harga. Tabel belum ada (Worker paper belum pernah jalan) = agregat
    kosong, bukan error. */
-function publicAggregate(stats) {
+function publicAggregate(stats, symbol) {
+  const sym = normalizePaperSymbol(symbol || SYMBOL);
   const pick = (x) => ({
     n: x.n,
     wr: x.wr,
@@ -548,8 +603,12 @@ function publicAggregate(stats) {
   });
   return {
     label: 'Statistik Plan Terfilter (Paper)',
-    sublabel: 'Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli',
+    sublabel: sym === 'BTCUSD'
+      ? 'BTCUSD: aturan dari emas, belum teruji di BTC, uji paper — ' +
+        'hasil paper sesudah asumsi biaya spread BTC, bukan P/L asli'
+      : 'Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli',
     unit: 'R',
+    cost_assumption_usd: COST_BY_SYMBOL[sym],
     total: pick(stats.total),
     per_tf: {
       M5: pick(stats.per_tf.M5),
@@ -573,15 +632,20 @@ export async function handlePlanPaperPublicStats(request, env) {
   if (request.method !== 'GET') {
     return json({ ok: false, error: 'method not allowed' }, 405);
   }
+  // ?symbol=BTCUSD untuk statistik BTC terpisah; tanpa parameter =
+  // XAUUSD (kompatibel mundur). Statistik dua simbol tidak dicampur.
+  const symbol = symbolParam(request);
+  if (!symbol) return json({ ok: false, error: SYMBOL_ERROR }, 400);
   const dbForCache = env[DB_BINDING];
-  const cachedStats = dbForCache && publicStatsCacheByDb.get(dbForCache);
+  const cacheBySymbol = dbForCache && publicStatsCacheByDb.get(dbForCache);
+  const cachedStats = cacheBySymbol && cacheBySymbol[symbol];
   if (cachedStats && Date.now() - cachedStats.at < PUBLIC_STATS_TTL_MS) {
     return json(cachedStats.body, 200,
       { 'Cache-Control': 'public, max-age=300' });
   }
   const empty = () => json({
-    ok: true, symbol: SYMBOL,
-    ...publicAggregate(computePlanPaperStats([])),
+    ok: true, symbol,
+    ...publicAggregate(computePlanPaperStats([], symbol), symbol),
   }, 200, { 'Cache-Control': 'public, max-age=300' });
   const db = env[DB_BINDING];
   if (!db) return empty();
@@ -592,18 +656,20 @@ export async function handlePlanPaperPublicStats(request, env) {
         'SELECT tf, decision_t, status, outcome, net_r FROM plan_paper ' +
           'WHERE symbol = ?1 ORDER BY decision_t ASC'
       )
-      .bind(SYMBOL)
+      .bind(symbol)
       .all());
   } catch (e) {
     if (/no such table/i.test(String(e && e.message || e))) return empty();
     throw e;
   }
   const body = {
-    ok: true, symbol: SYMBOL,
-    ...publicAggregate(computePlanPaperStats(results || [])),
+    ok: true, symbol,
+    ...publicAggregate(computePlanPaperStats(results || [], symbol), symbol),
   };
   if (dbForCache) {
-    publicStatsCacheByDb.set(dbForCache, { at: Date.now(), body });
+    const bySymbol = publicStatsCacheByDb.get(dbForCache) || {};
+    bySymbol[symbol] = { at: Date.now(), body };
+    publicStatsCacheByDb.set(dbForCache, bySymbol);
   }
   return json(body, 200, { 'Cache-Control': 'public, max-age=300' });
 }

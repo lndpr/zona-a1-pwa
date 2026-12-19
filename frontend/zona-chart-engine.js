@@ -45,6 +45,11 @@
    */
   function compute(candles, opts) {
     const swingLength = (opts && opts.swingLength) || 50;
+    // orientByBias (default false = persis Pine): arah fibo/zona mengikuti bias
+    // struktur (BULLISH = zona beli, BEARISH = zona jual). Tanpa ini, sisi zona
+    // ditentukan urutan waktu trailing high/low dan bisa BERLAWANAN dengan bias
+    // (zona BUY padahal bias/dashboard SELL). Dipakai Analis AI.
+    const orientByBias = !!(opts && opts.orientByBias);
     const n = candles.length;
     if (n < swingLength + 2) {
       return { ready: false, reason: "butuh minimal " + (swingLength + 2) + " candle" };
@@ -146,7 +151,7 @@
       }
 
       // --- zona, dihitung ulang tiap bar dari trailing top/bottom terkini ---
-      const bullishFibo = trailing.bottomTime < trailing.topTime;
+      const bullishFibo = orientByBias && swingBias !== 0 ? swingBias === BULLISH : trailing.bottomTime < trailing.topTime;
       const range = trailing.top - trailing.bottom;
       const lvl62 = bullishFibo ? trailing.top - 0.62 * range : trailing.bottom + 0.62 * range;
       const lvl77 = bullishFibo ? trailing.top - 0.77 * range : trailing.bottom + 0.77 * range;
@@ -184,7 +189,7 @@
     }
 
     // --- state final (dipakai buat render zona + dashboard) ---
-    const bullishFibo = trailing.bottomTime < trailing.topTime;
+    const bullishFibo = orientByBias && swingBias !== 0 ? swingBias === BULLISH : trailing.bottomTime < trailing.topTime;
     const range = trailing.top - trailing.bottom;
     const lvl62 = bullishFibo ? trailing.top - 0.62 * range : trailing.bottom + 0.62 * range;
     const lvl77 = bullishFibo ? trailing.top - 0.77 * range : trailing.bottom + 0.77 * range;
