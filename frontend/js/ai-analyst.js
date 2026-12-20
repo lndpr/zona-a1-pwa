@@ -2083,7 +2083,8 @@
               'dipertahankan.');
       }
     }
-    return { direction: dir, pullback: pullback,
+    return { direction: dir, directionSource: a.planDirectionSource || null,
+      pullback: pullback,
       main: { points: mainPts, target: target,
         nearestTarget: nearestTarget, targetKind: targetKind,
         label: 'Rencana utama → ' + fmt(target) },
@@ -2419,6 +2420,66 @@
         ' — tidak lagi ditampilkan sebagai sinyal aktif.' +
         btcNoteSuffix(out.symbol);
     }
+    return out;
+  }
+
+  /* Sinyal aktif dari paper server = sumber kebenaran status
+     menunggu/terbuka (statistik membaca tabel yang sama). Deteksi
+     ulang dari candle di frontend bisa berbeda dari server (jendela
+     konteks, kursor paper, backfill) — bug 20 Des 2026: statistik
+     BTCUSD H1 "1 terbuka" tetapi panel hanya menampilkan kandidat
+     bar terakhir "tidak memenuhi", sinyal aktifnya hilang. Bila
+     server punya kandidat menunggu/sinyal aktif, itu yang tampil di
+     kartu + chart; penilaian kandidat bar terakhir disebut terpisah
+     dan tidak membatalkan sinyal yang sedang berjalan. */
+  function applyServerFilteredSignal(fp, server, currentPrice) {
+    if (!fp || !server || (server.state !== 'waiting' &&
+        server.state !== 'active') || !server.direction ||
+        !isNum(server.target) || !isNum(server.invalidation)) return fp;
+    if (server.tf && fp.tf && server.tf !== fp.tf) return fp;
+    if (server.symbol && fp.symbol &&
+        normalizeSymbol(server.symbol) !== normalizeSymbol(fp.symbol)) {
+      return fp;
+    }
+    var sig = {
+      state: server.state, tf: server.tf || fp.tf,
+      symbol: normalizeSymbol(server.symbol || fp.symbol || 'XAUUSD'),
+      direction: server.direction,
+      decisionT: isNum(server.decisionT) ? server.decisionT : null,
+      planPrice: isNum(server.planPrice) ? server.planPrice : null,
+      target: server.target, invalidation: server.invalidation,
+      swingInvalidation: isNum(server.swingInvalidation)
+        ? server.swingInvalidation : server.invalidation,
+      riskSwing: isNum(server.riskSwing) ? server.riskSwing
+        : (isNum(server.planPrice)
+          ? Math.abs(server.planPrice - server.invalidation) : null),
+      confirmWaitBars: server.confirmWaitBars ||
+        FILTERED_CONFIRM_WAIT[server.tf || fp.tf] || 3,
+      targetLabel: server.targetLabel || fp.targetLabel || '1,5R',
+      entry: isNum(server.entry) ? server.entry : null,
+      entryT: isNum(server.entryT) ? server.entryT : null,
+      source: 'server'
+    };
+    var latestSentence = fp.sentence || '';
+    var latestIsSame = fp.signal && fp.signal.decisionT === sig.decisionT &&
+      fp.signal.state === sig.state;
+    var out = applyFilteredSignal(fp, sig, currentPrice);
+    out.source = 'server';
+    if (latestSentence && !latestIsSame) {
+      out.latestSentence = latestSentence;
+      out.sentence += ' Penilaian kandidat bar terakhir terpisah: ' +
+        latestSentence + ' Itu tidak membatalkan ' +
+        (sig.state === 'active' ? 'sinyal aktif' : 'kandidat menunggu') +
+        ' dari keputusan ' + fmtWibTime(sig.decisionT) + ' di atas.';
+    }
+    // Penanda status (applyFilteredPlanStatus) mengembalikan
+    // baseSentence/baseStatus: reset ke sinyal server agar status
+    // menunggu kandidat lokal tidak menimpa sinyal aktif server.
+    out.baseSentence = out.sentence;
+    out.baseArrowLabel = out.arrowLabel;
+    out.baseStatus = out.status;
+    out.touchStatus = null;
+    out.statusSentence = null;
     return out;
   }
 
@@ -2767,6 +2828,12 @@
     if (!lock || lock.v !== 2 || lock.symbol !== symbol || lock.tf !== tf ||
         !lock.analysis || !lock.analysis.ok) {
       return { ok: false, reason: 'snapshot tidak valid', ageBars: 0, merged: null };
+    }
+    // Snapshot sisa bug zona kosong (plan tanpa arah, chart kosong):
+    // buang jujur agar klik berikutnya membentuk plan bergambar.
+    if (!lock.analysis.plan || !lock.analysis.plan.direction) {
+      return { ok: false, reason: 'plan lama tanpa arah (zona kosong)',
+        ageBars: 0, merged: null };
     }
     var merged = mergePlanLockCandles(lock, candles);
     if (!merged) {
@@ -4289,13 +4356,25 @@
       }
     });
     result.trade = result.zonaSignal.trade;
-    if (!showZona) {
-      // Arah bacaan analisa dalam/plan dari struktur, bukan zona.
+    /* Arah plan/bukti visual TIDAK boleh mati hanya karena zona EA
+       kosong/basi/bias netral (bug 19 Des 2026: klik Analisa AI di
+       M1/M5 XAUUSD+BTCUSD tidak menggambar apa pun saat /api/zones
+       kosong — waitedDirection null mematikan buildPlan + semua
+       layer evidence). Zona tersedia: arah plan mengikuti bias zona
+       seperti semula. Zona tidak tersedia/netral (atau TF M15+):
+       arah plan dibaca dari struktur/tren candle close, sama seperti
+       analisa dalam. Ini TIDAK mengarang zona/sinyal zona: kartu
+       zona tetap WAIT jujur "belum tersedia", skor/trade zona tetap
+       hanya dari zona dashboard. */
+    result.planDirectionSource = result.zonaSignal.waitedDirection
+      ? 'zona' : 'struktur';
+    if (!result.zonaSignal.waitedDirection) {
       result.zonaSignal.waitedDirection =
         result.structure && result.structure.bias === 'Bullish' ? 'BUY'
         : result.structure && result.structure.bias === 'Bearish' ? 'SELL'
         : result.trend === 'naik' ? 'BUY'
         : result.trend === 'turun' ? 'SELL' : null;
+      result.zonaSignal.planDirectionFallback = true;
     }
 
     var sig = result.zonaSignal;
@@ -4362,9 +4441,23 @@
           var win = sigCandles.slice(Math.max(0, idx - 239), idx + 1);
           var decisionClose = sigCandles[idx].t +
             TF_DURATION_MINUTES[opts.tf] * 60000;
+          // Konteks TF besar dipotong per bar keputusan (hanya yang
+          // sudah close saat itu, maks 240) — memakai konteks hari
+          // ini untuk bar lama = lookahead dan kandidat historis
+          // berubah tiap candle baru, beda dari paper server.
+          var histHigher = {};
+          Object.keys(opts.higherCandles || {}).forEach(function (htf) {
+            var dur = (TF_DURATION_MINUTES[htf] || 0) * 60000;
+            var list = opts.higherCandles[htf];
+            if (Array.isArray(list)) {
+              histHigher[htf] = list.filter(function (c) {
+                return !dur || c.t + dur <= decisionClose;
+              }).slice(-240);
+            }
+          });
           var hist = analyze(win, {
             symbol: result.symbol,
-            tf: opts.tf, zona: null, higherCandles: opts.higherCandles,
+            tf: opts.tf, zona: null, higherCandles: histHigher,
             now: decisionClose, decisionClose: decisionClose,
             skipFilteredSignal: true
           });
@@ -4560,7 +4653,10 @@
             'target — candle baru hanya memperbarui penanda status.';
         return '<p class="maa-zona-note">' + head +
           ' Klik <b>Analisa AI</b> menganimasi ulang plan yang sama; ' +
-          'plan baru hanya sesudah plan ini selesai.' +
+          'rencana utama baru hanya sesudah plan ini selesai. ' +
+          'Setup lain tetap hidup terpisah: kandidat/sinyal plan ' +
+          'terfilter dan sinyal zona skor di atas 70 bisa muncul ' +
+          'selama plan utama belum selesai, tanpa menggantinya.' +
           (formingL
             ? ' Harga berjalan <b>' + fmt(formingL.c) + '</b> hanya info penanda, tidak masuk perhitungan plan terkunci.'
             : '') + '</p>';
@@ -5045,8 +5141,12 @@
     }
 
     /* Zona M1/M5 tetap live dari dashboard/EA walau plan terkunci:
-       analisa segar hanya untuk zona/skor/sinyal zona, lalu plan +
-       plan terfilter + bukti layer terkunci ditimpa balik. */
+       analisa segar hanya untuk zona/skor/sinyal zona, lalu plan
+       utama terkunci ditimpa balik. Sinyal zona skor>70 yang baru
+       muncul selama plan utama belum selesai TETAP tampil terpisah
+       (setup baru tidak tertahan pakem rencana utama). Plan
+       terfilter yang sedang tampil dipertahankan di sini dan
+       diperbarui terpisah oleh refreshFilteredWhileLocked. */
     function overlayFreshZona(lock) {
       if (!zonaVisibleTf(state.tf)) return;
       if (!isLiveMode()) applyZonaResult(demoZonaResult(state.tf), state.tf);
@@ -5057,14 +5157,108 @@
         now: nowMs()
       });
       if (!fresh.ok) return;
+      var curFp = state.analysis && state.analysis.filteredPlan;
       fresh.plan = cloneJson(lock.analysis.plan);
-      fresh.filteredPlan = cloneJson(lock.analysis.filteredPlan);
+      fresh.filteredPlan = cloneJson(curFp || lock.analysis.filteredPlan);
+      fresh.filteredSignal = cloneJson(
+        (state.analysis && state.analysis.filteredSignal) ||
+        lock.analysis.filteredSignal || null);
       fresh.deep = cloneJson(lock.analysis.deep);
-      if (lock.analysis.evidence) fresh.evidence = cloneJson(lock.analysis.evidence);
+      // Bukti layer terkunci dipertahankan, kecuali snapshot lama
+      // kosong total (bug zona kosong): pakai bukti segar agar chart
+      // tidak kosong selamanya.
+      var lockLayers = lock.analysis.evidence &&
+        lock.analysis.evidence.layers;
+      var lockHasEvidence = lockLayers && Object.keys(lockLayers)
+        .some(function (k) { return k !== 'zona' && lockLayers[k]; });
+      if (lockHasEvidence) {
+        fresh.evidence = cloneJson(lock.analysis.evidence);
+      }
+      fresh.tradeAnchorT = fresh.lastClosedT;
       fresh.lastClosedT = lock.anchorT;
       fresh.lastClosedCloseT = lock.lockedCloseT;
       state.analysis = fresh;
       state.evidence = fresh.evidence || null;
+      if (state.evidence) {
+        state.layers = Object.assign({}, state.evidence.layers);
+      }
+    }
+    /* Setup baru selama rencana utama pakem belum TP/invalid:
+       kandidat/sinyal plan terfilter dihitung ulang dari candle
+       close terbaru (satu aktif per TF, definisi paper yang sama)
+       dan ditampilkan terpisah TANPA mengganti plan utama
+       terkunci. Sebelumnya filteredPlan ikut membeku di snapshot
+       kunci, jadi setup terfilter baru tidak pernah muncul sampai
+       plan utama selesai — itu diperbaiki di sini. */
+    function refreshFilteredWhileLocked(lock) {
+      if (!lock || lock.finished || !FILTERED_TF_MINUTES[state.tf]) {
+        return Promise.resolve(false);
+      }
+      var seq = state.loadSeq, tf = state.tf, sym = state.symbol;
+      return Promise.resolve(loadHigherCandles(tf)).then(function (ctxRaw) {
+        if (seq !== state.loadSeq || tf !== state.tf ||
+            sym !== state.symbol || state.lock !== lock ||
+            lock.finished || !state.analysis) return false;
+        var ctx = ctxRaw && ctxRaw.higherCandles !== undefined
+          ? ctxRaw : { higherCandles: ctxRaw || {}, signalCandles: null };
+        var fresh = analyze(state.candles, {
+          symbol: sym, tf: tf, zona: state.zona,
+          zonaUnavailableReason: state.zonaStatus &&
+            state.zonaStatus.reason,
+          higherCandles: ctx.higherCandles,
+          signalCandles: ctx.signalCandles || state.candles,
+          now: nowMs()
+        });
+        if (!fresh.ok || !fresh.filteredPlan) return false;
+        if (ctx.serverSignal) {
+          fresh.filteredPlan = applyServerFilteredSignal(
+            fresh.filteredPlan, ctx.serverSignal, fresh.price);
+          fresh.filteredSignal = fresh.filteredPlan.signal || null;
+        }
+        var fp = cloneJson(fresh.filteredPlan);
+        var sig = fp.signal || null;
+        var closed = closedCandles(state.candles, tf, nowMs());
+        var anchorI = -1, lastI = closed.length - 1;
+        closed.forEach(function (c, i) {
+          if (c.t === lock.anchorT) anchorI = i;
+        });
+        if (fp.points && anchorI >= 0) {
+          var startT = sig
+            ? (sig.state === 'active' ? sig.entryT : sig.decisionT)
+            : fresh.lastClosedT;
+          var startI = lastI;
+          closed.forEach(function (c, i) {
+            if (c.t === startT) startI = i;
+          });
+          fp.points = [
+            { di: startI - anchorI,
+              price: sig && sig.state === 'active'
+                ? sig.entry : fp.planPrice },
+            { di: startI - anchorI + 11, price: fp.target }];
+        }
+        if (sig && sig.decisionT != null) {
+          annotateFilteredPlanOrigin(fp, closed.filter(function (c) {
+            return c.t > sig.decisionT;
+          }).length);
+        }
+        state.analysis.filteredPlan = fp;
+        state.analysis.filteredSignal = sig;
+        if (state.analysis.deep) {
+          var fpSec = null;
+          state.analysis.deep.sections.forEach(function (sc) {
+            if (sc.kind === 'filtered') fpSec = sc;
+          });
+          if (fpSec) fpSec.items[0] = fp.sentence;
+          else state.analysis.deep.sections.unshift({
+            kind: 'filtered',
+            title: fp.label || FILTERED_PLAN_LABEL,
+            items: [fp.sentence] });
+        }
+        refreshPlanStatuses(state.analysis, state.candles, tf, nowMs());
+        draw(state.anim ? state.anim.progress : 1);
+        renderPanel();
+        return true;
+      }).catch(function () { return false; });
     }
     /* Tampilkan kembali plan terkunci TF ini (ganti TF bolak-balik /
        refresh halaman): plan yang sama persis, penanda diperbarui
@@ -5108,6 +5302,7 @@
       refreshModeUI();
       draw(1);
       renderPanel();
+      if (!r.finished) refreshFilteredWhileLocked(lock);
       return true;
     }
 
@@ -5325,7 +5520,8 @@
             ? resampleWeekly(demoCandles('D1'))
             : demoCandles(htf);
         });
-        return { higherCandles: demo, signalCandles: demoCandles(tf) };
+        return { higherCandles: demo, signalCandles: demoCandles(tf),
+          serverSignal: opts.serverFilteredSignal || null };
       }
       var key = state.symbol + '|' + tf;
       if (higherCache.key === key && Date.now() - higherCache.at < 55000) {
@@ -5348,14 +5544,28 @@
         jobs.push(fetchCandlesRaw(tf, 500)
           .then(function (cs) { return ['__signal', cs]; })
           .catch(function () { return ['__signal', null]; }));
+        // Sinyal aktif paper server (sumber statistik "terbuka"):
+        // satu GET kecil per klik/close, ter-cache 55 dtk bersama
+        // konteks di atas (hemat request/D1: 1 baris terindeks).
+        var activeUrl = opts.apiUrl.replace(/\/candles(\?.*)?$/,
+          '/plan-paper/active') + '?symbol=' +
+          encodeURIComponent(state.symbol) + '&tf=' + encodeURIComponent(tf);
+        jobs.push(fetch(activeUrl).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        }).then(function (d) {
+          return ['__serverSignal', d && d.active ? d.active : null];
+        }).catch(function () { return ['__serverSignal', null]; }));
       }
       return Promise.all(jobs).then(function (pairs) {
-        var out = {}, signalCandles = null;
+        var out = {}, signalCandles = null, serverSignal = null;
         pairs.forEach(function (p) {
           if (p[0] === '__signal') signalCandles = p[1];
+          else if (p[0] === '__serverSignal') serverSignal = p[1];
           else if (p[1] && p[1].length) out[p[0]] = p[1];
         });
-        var data = { higherCandles: out, signalCandles: signalCandles };
+        var data = { higherCandles: out, signalCandles: signalCandles,
+          serverSignal: serverSignal };
         higherCache = { key: key, at: Date.now(), data: data };
         return data;
       });
@@ -5438,6 +5648,9 @@
             state.lockAgeBars = er.ageBars;
             if (!er.finished) {
               state.closedSig = closedSignature(state.candles, state.tf);
+              // Setup terfilter/zona baru tetap dicari terpisah;
+              // rencana utama yang dianimasikan ulang tidak berubah.
+              refreshFilteredWhileLocked(existingLock);
               refreshModeUI();
               // Animasi ulang plan yang sama persis.
               var durReuse = isNum(opts.animationMs)
@@ -5484,6 +5697,20 @@
         signalCandles: ctx.signalCandles || state.candles,
         now: nowMs()
       });
+      if (ctx.serverSignal && currentAnalysis.filteredPlan) {
+        currentAnalysis.filteredPlan = applyServerFilteredSignal(
+          currentAnalysis.filteredPlan, ctx.serverSignal,
+          currentAnalysis.price);
+        currentAnalysis.filteredSignal =
+          currentAnalysis.filteredPlan.signal || null;
+        if (currentAnalysis.deep) {
+          currentAnalysis.deep.sections.forEach(function (sc) {
+            if (sc.kind === 'filtered') {
+              sc.items[0] = currentAnalysis.filteredPlan.sentence;
+            }
+          });
+        }
+      }
       state.analysis = currentAnalysis;
       /* Tanda candle close SAAT analisa ini dibuat. Refresh berikutnya
          membandingkan tanda candle close baru terhadap tanda tersimpan
@@ -6063,9 +6290,17 @@
       // mencapai bar terakhir, agar labelnya tidak melayang saat pan.
       // Mengikuti layer BR1/BR2 (sumber sinyal), bukan layer Pola.
       if (a && a.trade && state.layers.zona && atLatest) {
-        drawTrade(ctx, a, x, y, aLastI, future, padL, plotW, p4);
+        // Sinyal zona segar selama plan utama terkunci berjangkar di
+        // bar close terbarunya sendiri, bukan bar awal plan.
+        var tradeI = aLastI;
+        if (a.tradeAnchorT != null) {
+          for (var ti = candles.length - 1; ti >= 0; ti--) {
+            if (candles[ti].t === a.tradeAnchorT) { tradeI = ti; break; }
+          }
+        }
+        drawTrade(ctx, a, x, y, tradeI, future, padL, plotW, p4);
         drawConfluenceChips(ctx, a, padL, padT, plotW, p4);
-        drawSignalFx(ctx, a, candles[aLastI], x, y, aLastI, padL, plotW, padT, plotH, prog, p4);
+        drawSignalFx(ctx, a, candles[tradeI], x, y, tradeI, padL, plotW, padT, plotH, prog, p4);
       }
 
       // harga terakhir (garis di dalam clip, label sumbu di luar clip;
@@ -7055,7 +7290,9 @@
           '</b> • close terakhir <b>' + fmt(a.price) + '</b></p>' +
           zoneSourceHtml(z);
       } else if (!z) {
-        html += '<p>' + esc(zonaUnavailableText()) + '</p>';
+        html += '<p>' + esc(zonaUnavailableText()) +
+          ' Panah plan + garis TP/SL tetap digambar dari candle close ' +
+          '(arah struktur/tren); sinyal zona menunggu zona EA tersedia.</p>';
       }
       if (zoneRows.length) {
         html += '<ul class="maa-candidates">' + zoneRows.map(function (r) {
@@ -7085,7 +7322,7 @@
         var waitTitle = sig && sig.score != null && sig.activeZone
           ? 'WAIT — sudah di zona ' + sig.activeZone.name + ', skor sinyal ' +
             sig.score + '/100 belum di atas ' + SIGNAL_SCORE_THRESHOLD + '.'
-          : sig && sig.waitedDirection
+          : sig && sig.waitedDirection && zoneRows.length
             ? 'WAIT — menunggu harga masuk zona ' + sig.waitedDirection + '.'
             : 'WAIT — belum ada setup zona aktif.';
         html += '<p><b>' + waitTitle + '</b></p>';
@@ -7344,6 +7581,11 @@
           if (lr.finished && !lock.finished) finishLock(lr.reason);
           draw(state.anim ? state.anim.progress : 1);
           renderPanel();
+          // Candle close baru: kandidat/sinyal terfilter baru boleh
+          // muncul terpisah selama plan utama belum selesai.
+          if (closedChanged && !lr.finished) {
+            refreshFilteredWhileLocked(lock);
+          }
         } else if (closedChanged || zonaChanged) {
           // Tanpa kunci (jalur lama): candle close baru memperbarui
           // analisa tanpa replay animasi, lalu hasilnya dikunci.
@@ -7453,6 +7695,7 @@
     buildFilteredPlan: buildFilteredPlan,
     detectFilteredPlanSignal: detectFilteredPlanSignal,
     applyFilteredSignal: applyFilteredSignal,
+    applyServerFilteredSignal: applyServerFilteredSignal,
     planTouchStatus: planTouchStatus,
     applyMainPlanStatus: applyMainPlanStatus,
     applyFilteredPlanStatus: applyFilteredPlanStatus,

@@ -1,5 +1,5 @@
 /* ZONA A1 PWA Service Worker — preserves existing Worker Web Push flow. */
-const CACHE_VERSION = "zona-a1-pwa-v29";
+const CACHE_VERSION = "zona-a1-pwa-v36";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -80,6 +80,7 @@ self.addEventListener("push", (event) => {
     let title = "ALERT ZONA A1";
     let body = "Harga masuk area blok BR1/BR2. Buka ZONA A1 untuk detail.";
     let tag = "a1-zone";
+    let url = null;
     try {
       // timeout 3,5 dtk: jangan sampai notif tertahan kalau Worker lambat — fallback ke teks bawaan
       const response = await fetch(API + "/api/push/last", { cache: "no-store", signal: AbortSignal.timeout(3500) });
@@ -89,6 +90,8 @@ self.addEventListener("push", (event) => {
           title = payload.title;
           body = payload.body || body;
           tag = payload.tag || tag;
+          // v33: deep-link notif sinyal terfilter (simbol+TF terkait).
+          if (payload.url && String(payload.url).startsWith("/")) url = payload.url;
         }
       }
     } catch (_) { /* Keep fallback notification text. */ }
@@ -99,7 +102,7 @@ self.addEventListener("push", (event) => {
       renotify: true,
       icon: "/assets/icons/icon-192.png",
       badge: "/assets/icons/icon-192.png",
-      data: { url: String(tag).startsWith("a1-usd-holiday-") ? "/ebook.html" : "/#a1LiveZones" }
+      data: { url: url || (String(tag).startsWith("a1-usd-holiday-") ? "/ebook.html" : "/#a1LiveZones") }
     });
   })());
 });

@@ -1960,10 +1960,19 @@ window.A1ZonesLatest=null;
 (function () {
   var mountEl = document.getElementById('matary-ai-analyst');
   if (!mountEl || !window.MATARY_AI_ANALYST) return;
+  // v33 deep-link notif sinyal terfilter: ?symbol=BTCUSD&tf=H1
+  // membuka Analis AI di simbol+TF sinyal itu (whitelist saja).
+  var deepParams = new URLSearchParams(window.location.search);
+  var deepSymbol = ['XAUUSD', 'BTCUSD'].includes(
+    String(deepParams.get('symbol') || '').toUpperCase())
+    ? String(deepParams.get('symbol')).toUpperCase() : 'XAUUSD';
+  var deepTf = ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'].includes(
+    String(deepParams.get('tf') || '').toUpperCase())
+    ? String(deepParams.get('tf')).toUpperCase() : 'M30';
   var analystApi = window.MATARY_AI_ANALYST.mount(mountEl, {
-    symbol: 'XAUUSD',
+    symbol: deepSymbol,
     symbols: ['XAUUSD', 'BTCUSD'],
-    tf: 'M30',
+    tf: deepTf,
     /* Endpoint candle live: GET /api/candles di Worker (diisi EA
        MataryCandleFeeder). Selama endpoint belum ter-deploy/kosong/gagal,
        modul otomatis memakai data demo historis berlabel jelas; data live
@@ -1980,7 +1989,7 @@ window.A1ZonesLatest=null;
        candle emas. Zona BTC M1/M5 hanya dari EA zona chart BTCUSD. */
   });
   window.A1AnalystApi = analystApi;
-  window.A1AnalystSymbol = 'XAUUSD';
+  window.A1AnalystSymbol = deepSymbol;
   // Dashboard zona mengganti simbol -> Analis AI ikut (satu simbol
   // aktif; poll zona gabungan tidak pernah poll dua simbol).
   document.addEventListener('a1:zone-symbol', function (ev) {
@@ -2056,7 +2065,7 @@ window.A1ZonesLatest=null;
       <h3 id="a1PlanPaperTitle">Statistik Plan Terfilter (Paper) — XAUUSD</h3>
       <span class="section-tag">PAPER • R</span>
     </div>
-    <p class="a1-pp-sub" id="a1PlanPaperSub">Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
+    <p class="a1-pp-sub" id="a1PlanPaperSub">Kandidat edge M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
     <div id="a1PlanPaperBody"><div class="a1-pp-empty">Memuat statistik paper…</div></div>
    </section>
 
@@ -2923,7 +2932,7 @@ async function loadPlanPaperStats(){
  if(title)title.textContent="Statistik Plan Terfilter (Paper) — "+symbol;
  if(sub)sub.textContent=symbol==="BTCUSD"
   ?"BTCUSD: aturan dari emas, belum teruji di BTC, uji paper — hasil paper sesudah asumsi biaya spread BTC, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve."
-  :"Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.";
+  :"Kandidat edge M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.";
  /* v21 hemat: statistik paper cukup 1x/5 menit per simbol. */
  loadPlanPaperStats._cache=loadPlanPaperStats._cache||{};
  const cached=loadPlanPaperStats._cache[symbol];
@@ -2944,6 +2953,40 @@ async function loadPlanPaperStats(){
   }
  }
  if(symbol!==a1PlanPaperSymbol)return; // simbol sudah berganti
+ /* v31 pengaman total panel: panel hanya M15/M30/H1/H4. Bila worker
+    lama/cache statistik mengembalikan total yang masih memuat histori
+    M5, total dihitung ulang dari baris yang tampil. Worker baru sudah
+    mengirim total non-M5 yang cocok dengan baris tampil; total itu
+    dipakai apa adanya agar PF/DD kronologisnya persis. */
+ const panelTfs=["M15","M30","H1","H4"];
+ const panelRows=panelTfs.map(tf=>d.per_tf[tf]||{});
+ const panelN=panelRows.reduce((a,x)=>a+(Number(x.n)||0),0);
+ const panelTotalR=panelRows.reduce((a,x)=>a+(Number(x.total_r)||0),0);
+ let panelTotal=d.total;
+ if((Number(d.total.n)||0)!==panelN||Math.abs((Number(d.total.total_r)||0)-panelTotalR)>0.011){
+  const gross=x=>{
+   const total=Number(x.total_r)||0;
+   if(x.pf==null)return{gw:Math.max(total,0),gl:0};
+   const pf=Number(x.pf);
+   if(!(pf>0))return{gw:0,gl:Math.max(-total,0)};
+   if(Math.abs(pf-1)<0.0005)return{gw:Math.max(total,0),gl:Math.max(-total,0)};
+   const gl=total/(pf-1);
+   return{gw:Math.max(pf*gl,0),gl:Math.max(gl,0)};
+  };
+  const wins=panelRows.reduce((a,x)=>a+Math.round((Number(x.wr)||0)*(Number(x.n)||0)/100),0);
+  const gw=panelRows.reduce((a,x)=>a+gross(x).gw,0);
+  const gl=panelRows.reduce((a,x)=>a+gross(x).gl,0);
+  panelTotal={
+   n:panelN,
+   wr:panelN?+(100*wins/panelN).toFixed(1):null,
+   total_r:+panelTotalR.toFixed(2),
+   expectancy_r:panelN?+(panelTotalR/panelN).toFixed(4):null,
+   pf:gl>0?+(gw/gl).toFixed(3):null,
+   max_dd_r:+Math.min(0,...panelRows.map(x=>Number(x.max_dd_r)||0)).toFixed(2),
+   waiting_confirm:panelRows.reduce((a,x)=>a+(Number(x.waiting_confirm)||0),0),
+   open:panelRows.reduce((a,x)=>a+(Number(x.open)||0),0)
+  };
+ }
  const fmtR=(v,dec)=>v==null||!isFinite(Number(v))?"—":(Number(v)>0?"+":"")+Number(v).toFixed(dec==null?2:dec)+"R";
  const fmtPf=v=>v==null||!isFinite(Number(v))?"—":Number(v).toFixed(2);
  const fmtWr=v=>v==null||!isFinite(Number(v))?"—":Number(v).toFixed(1)+"%";
@@ -2965,20 +3008,19 @@ async function loadPlanPaperStats(){
    <div class="a1-pp-stat"><span>MAX DD</span><b>${fmtR(x.max_dd_r)}</b></div>
   </div>`;
  };
- if(!d.total.n){
+ if(!panelTotal.n){
   body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup '+symbol+' — pencatatan paper '+(symbol==="BTCUSD"?"BTC baru dimulai (aturan dari emas, belum teruji di BTC, uji paper).":"baru dimulai.")+'</div>'
-   +`<div class="a1-pp-status">M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
+   +`<div class="a1-pp-status">M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
   return;
  }
  body.innerHTML='<div class="a1-pp-rows">'
-  +row("M5",d.per_tf.M5||{})
   +row("M15",d.per_tf.M15||{})
   +row("M30",d.per_tf.M30||{})
   +row("H1",d.per_tf.H1||{})
   +row("H4",d.per_tf.H4||{})
-  +row("TOTAL",d.total,true)
+  +row("TOTAL",panelTotal,true)
   +'</div>'
-  +`<div class="a1-pp-status">Status aktif ${symbol} — M5: ${statusTxt(d.per_tf.M5||{})} • M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
+  +`<div class="a1-pp-status">Status aktif ${symbol} — M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
 }
 async function loadEquityCurve(year,month){
  const chart=document.getElementById("a1EqChart"); if(!chart)return;
