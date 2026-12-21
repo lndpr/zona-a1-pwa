@@ -63,13 +63,18 @@ export function ensureSchema(db) {
         db.prepare("CREATE TABLE IF NOT EXISTS zone_price_state (symbol TEXT PRIMARY KEY, last_price REAL NOT NULL, updated_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS market_schedule_state (id INTEGER PRIMARY KEY CHECK(id=1), market_state TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
         db.prepare("CREATE TABLE IF NOT EXISTS usd_holiday_push_state (event_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL)"),
-        db.prepare("CREATE TABLE IF NOT EXISTS push_last (id INTEGER PRIMARY KEY, title TEXT, body TEXT, tag TEXT, ts INTEGER)"),
+        db.prepare("CREATE TABLE IF NOT EXISTS push_last (id INTEGER PRIMARY KEY, title TEXT, body TEXT, tag TEXT, ts INTEGER, url TEXT)"),
         // v22 hemat D1: TickWatcher membaca state per symbol+last_seen.
         db.prepare("CREATE INDEX IF NOT EXISTS idx_zone_trigger_symbol_seen ON zone_trigger_state (symbol, last_seen)"),
         db.prepare("CREATE INDEX IF NOT EXISTS idx_zone_announce_symbol_seen ON zone_announcement_state (symbol, last_seen)"),
       ])
       .then(async () => {
         // Migrasi tabel lama agar zona yang sempat hilang bisa diberi grace period.
+        try {
+          await db.prepare("ALTER TABLE push_last ADD COLUMN url TEXT").run();
+        } catch (e) {
+          if (!String((e && e.message) || e).toLowerCase().includes("duplicate column")) throw e;
+        }
         try {
           await db.prepare("ALTER TABLE zone_announcement_state ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0").run();
         } catch (e) {
@@ -204,7 +209,7 @@ export async function handlePush(request, env) {
     await ensureSchema(db);
 
     if (path === "/api/push/last" && request.method === "GET") {
-      const row = await db.prepare("SELECT title, body, tag, ts FROM push_last WHERE id=1").first();
+      const row = await db.prepare("SELECT title, body, tag, ts, url FROM push_last WHERE id=1").first();
       return json(row || {});
     }
 
@@ -234,8 +239,8 @@ export async function handlePush(request, env) {
     if (path === "/api/push/test" && request.method === "POST") {
       if (!isPushAdmin(request, env)) return json({ error: "unauthorized" }, 401);
       await db.prepare(
-        "INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts"
-      ).bind("TES ZONA A1", "Notifikasi HP berfungsi. Alert zona akan masuk seperti ini.", "a1-test", Date.now()).run();
+        "INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url"
+      ).bind("TES ZONA A1", "Notifikasi HP berfungsi. Alert zona akan masuk seperti ini.", "a1-test", Date.now(), null).run();
       const { results } = await db.prepare("SELECT endpoint FROM push_subs").all();
       return json({ subscribers: results.length, ...(await sendAll(env, db, results.map((r) => r.endpoint))) });
     }
@@ -350,8 +355,8 @@ export async function commitAndPush(env, db, stmts, fired, price, now = Date.now
   if (fired.length > 3) lines.push(`+${fired.length - 3} zona lain`);
   const title = fired.length === 1 ? `ZONA ${fired[0].bias} ${fired[0].tf} · ${fired[0].block} TRIGGERED` : `${fired.length} ZONA TRIGGERED`;
   stmts.push(
-    db.prepare("INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts")
-      .bind(title, lines.join("\n"), "a1-zone", now)
+    db.prepare("INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url")
+      .bind(title, lines.join("\n"), "a1-zone", now, null)
   );
   await db.batch(stmts);
   const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
@@ -370,11 +375,64 @@ export async function commitNewZoneAndPush(env, db, zones, now = Date.now()) {
     : `${zones.length} NEW ZONES · XAUUSD`;
   const body = `Zona baru terbentuk pada XAUUSD.\n${lines.join("\n")}\nPantau area dan tunggu konfirmasi sebelum entry.`;
   await db.prepare(
-    "INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts"
-  ).bind(title, body, `a1-new-zone-${now}`, now).run();
+    "INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url"
+  ).bind(title, body, `a1-new-zone-${now}`, now, null).run();
   const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
   if (!subs.length) return { announced: zones.length, subscribers: 0 };
   return { announced: zones.length, ...(await sendAll(env, db, subs.map(s => s.endpoint))) };
+}
+
+/* ---------------- notifikasi mapping terfilter (v33, wording v34) ----
+   Permintaan eksplisit user 21 Des 2026: push saat plan terfilter
+   lolos filter + candle konfirmasi (transisi menunggu -> aktif di
+   paper server). Wording v34 bahasa mapping/pantauan-edukasi, tidak
+   mengarahkan open. Penerima = semua subscriber push_subs yang sama
+   dengan alert zona. Dedupe/klaim sekali per sinyal ada di
+   plan-paper.js (signal_notified_at); fungsi ini hanya format +
+   kirim. Push tetap tanpa payload: SW membaca /api/push/last. */
+
+export function filteredSignalNotification(signals) {
+  const list = (Array.isArray(signals) ? signals : [signals]).filter(Boolean);
+  const arah = (x) => x.direction === "BUY" ? "naik" : "turun";
+  const levels = (x) =>
+    `Level acuan ${fmt(x.entry_price)} · ` +
+    `Invalidasi ${fmt(x.invalidation)} · Target mapping ${fmt(x.target)}`;
+  const label = (hasBtc) =>
+    "Bahan pantauan dan edukasi, bukan ajakan entry. " +
+    "Kandidat edge." +
+    (hasBtc ? " Aturan dari emas, belum terbukti di BTC." : "");
+  if (list.length === 1) {
+    const x = list[0];
+    return {
+      title: `MAPPING TERFILTER TERKONFIRMASI — ${x.symbol} ${x.tf}`,
+      body: `Arah bacaan ${arah(x)} · ${levels(x)}\n` +
+        label(x.symbol === "BTCUSD"),
+      tag: `a1-filtered-${x.symbol}-${x.tf}-${x.decision_t}`,
+      url: `/?symbol=${x.symbol}&tf=${x.tf}#matary-ai-analyst`,
+    };
+  }
+  return {
+    title: `${list.length} MAPPING TERFILTER TERKONFIRMASI`,
+    body: list.slice(0, 4).map((x) =>
+      `Arah bacaan ${arah(x)} ${x.symbol} ${x.tf} · ${levels(x)}`).join("\n") +
+      "\n" + label(list.some((x) => x.symbol === "BTCUSD")),
+    tag: "a1-filtered-" + list.map((x) => `${x.symbol}-${x.tf}-${x.decision_t}`).join("-"),
+    url: `/?symbol=${list[0].symbol}&tf=${list[0].tf}#matary-ai-analyst`,
+  };
+}
+
+export async function notifyFilteredSignals(env, db, signals, now = Date.now()) {
+  const list = (Array.isArray(signals) ? signals : [signals]).filter(Boolean);
+  if (!list.length) return { notified: 0, subscribers: 0 };
+  await ensureSchema(db);
+  const n = filteredSignalNotification(list);
+  await db.prepare(
+    "INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url"
+  ).bind(n.title, n.body, n.tag, now, n.url).run();
+  const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
+  if (!subs.length) return { notified: list.length, subscribers: 0 };
+  return { notified: list.length, subscribers: subs.length,
+    ...(await sendAll(env, db, subs.map((x) => x.endpoint))) };
 }
 
 /* ---------------- market weekend notifications ---------------- */
@@ -415,8 +473,8 @@ async function checkMarketWeekendNotification(env, db, now = Date.now()) {
   // Simpan status transisi dan isi notifikasi sebelum mengirim push agar cron berikutnya tidak mengulang.
   await db.batch([
     db.prepare("UPDATE market_schedule_state SET market_state=?, updated_at=? WHERE id=1").bind(nextState, now),
-    db.prepare("INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts")
-      .bind(title, body, tag, now),
+    db.prepare("INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url")
+      .bind(title, body, tag, now, null),
   ]);
   const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
   const delivery = await sendAll(env, db, subs.map((s) => s.endpoint));
@@ -477,8 +535,8 @@ async function checkUsdHolidayNotification(env, db, now = Date.now()) {
   const title = "USD HOLIDAY WATCH · BESOK";
   const body = `${event.name} jatuh besok (${event.date}, waktu AS). Yuk pelajari kembali materi di E-Book ZONA A1 sebelum trading. Aktivitas USD dapat lebih sepi; periksa spread dan jadwal XAUUSD broker.`;
   await db.prepare(
-    "INSERT INTO push_last (id, title, body, tag, ts) VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts"
-  ).bind(title, body, `a1-usd-holiday-${event.date}-${phase}`, now).run();
+    "INSERT INTO push_last (id, title, body, tag, ts, url) VALUES (1, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, body=excluded.body, tag=excluded.tag, ts=excluded.ts, url=excluded.url"
+  ).bind(title, body, `a1-usd-holiday-${event.date}-${phase}`, now, "/ebook.html").run();
   const { results: subs } = await db.prepare("SELECT endpoint FROM push_subs").all();
   const delivery = await sendAll(env, db, subs.map(s => s.endpoint));
   return { notified: true, event: event.name, date: event.date, phase, subscribers: subs.length, ...delivery };

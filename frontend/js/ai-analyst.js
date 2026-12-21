@@ -7,12 +7,12 @@
    dashboard (/api/zones), bukan hitungan chart sendiri: aktif bila arah
    zona BUY/SELL dan close terakhir di dalam zonanya. Plan terfilter
    M5/M15/M30/H1/H4 yang lolos syarat + candle konfirmasi menjadi sinyal entri
-   tersendiri di kartu ANALISA AI (kandidat edge, sedang diuji paper).
+   tersendiri di kartu ANALISA AI (kandidat edge).
    SIMBOL (v27, 19 Des 2026): XAUUSD + BTCUSD saja. Selector simbol di
    Analis AI; ganti simbol kembali polos, candle/zona/plan pakem per
    simbol+TF (kunci localStorage per simbol). Aturan plan terfilter BTC
    sama persis kandidat emas tetapi BELUM teruji di BTC — label jujur
-   "aturan dari emas, belum teruji di BTC, uji paper" di panel/kartu
+   "aturan dari emas, belum terbukti di BTC" di panel/kartu
    sinyal. Zona BTC M1/M5 hanya dari EA zona chart BTCUSD.
    M1 BOLEH entry (keputusan user 16 Des 2026, membatalkan aturan
    15 Des 2026): gerbangnya sama persis TF lain — klik Analisa AI,
@@ -71,11 +71,11 @@
     return SUPPORTED_SYMBOLS.indexOf(normalizeSymbol(raw)) >= 0;
   }
   var BTC_UNTESTED_NOTE =
-    'aturan dari emas, belum teruji di BTC, uji paper';
+    'aturan dari emas, belum terbukti di BTC';
   function btcNoteSuffix(symbol) {
     return normalizeSymbol(symbol) === 'BTCUSD'
       ? ' Catatan BTCUSD: ' + BTC_UNTESTED_NOTE +
-        ' — bukan kandidat yang sudah teruji di BTC.'
+        ' — bukan kandidat yang sudah terbukti di BTC.'
       : '';
   }
 
@@ -2091,7 +2091,7 @@
       alt: alt, geometry: geometry, sentence: sentence };
   }
 
-  /* Plan terfilter M5/M15/M30/H1/H4 — kandidat edge, sedang diuji paper.
+  /* Plan terfilter M5/M15/M30/H1/H4 — kandidat edge.
      Definisi PERSIS backtest (dipilih 2025, diuji 2026; belum edge
      terbukti; LAPORAN-CARI-EDGE-PLAN.md + LAPORAN-PLAN-H4-D1.md):
      - M30: target tetap 1,5R dari jarak harga plan ke invalidasi swing
@@ -2114,7 +2114,7 @@
      D1 tidak punya plan terfilter (sampel backtest terlalu kecil).
      Kandidat M5/M15 tipis (+0,038R/+0,032R, gagal spread $0,70) —
      label kandidat wajib, bukan edge terbukti. Ini bagian ANALISA. */
-  var FILTERED_PLAN_LABEL = 'Plan terfilter — kandidat edge, sedang diuji paper';
+  var FILTERED_PLAN_LABEL = 'Plan terfilter — kandidat edge';
   var FILTERED_PLAN_LABEL_BTC =
     'Plan terfilter BTCUSD — ' + BTC_UNTESTED_NOTE;
   function filteredPlanLabel(symbol) {
@@ -2252,13 +2252,13 @@
         btcNoteSuffix(base.symbol)
       : 'Tidak memenuhi syarat awal ' + plan.direction + ': ' + missing.join('; ') +
         '. Target ' + base.targetLabel + ' andaikata ' + fmt(target) + ', invalidasi ' +
-        fmt(invalidation) + ' — hanya bacaan arah, bukan kandidat paper.' +
+        fmt(invalidation) + ' — hanya bacaan arah, bukan kandidat terfilter.' +
         btcNoteSuffix(base.symbol);
     return base;
   }
 
   var FILTERED_SIGNAL_LABEL =
-    'Sinyal entri plan terfilter — kandidat edge, sedang diuji paper';
+    'Sinyal entri plan terfilter — kandidat edge';
   var FILTERED_SIGNAL_LABEL_BTC =
     'Sinyal entri plan terfilter BTCUSD — ' + BTC_UNTESTED_NOTE;
   function filteredSignalLabel(symbol) {
@@ -2656,7 +2656,7 @@
         ' dan invalidasi ' + fmt(fp.invalidation) +
         ' tersentuh di candle yang sama ' + touchWhen(st) +
         ' — urutan sentuhnya tidak diketahui dari data candle' +
-        (active ? '; paper server menghitungnya kalah (konservatif).' : '.');
+        (active ? '; dihitung kalah (konservatif).' : '.');
     }
     fp.sentence = fp.baseSentence + ' ' + fp.statusSentence;
     return fp;
@@ -3341,15 +3341,9 @@
     if (ctx.alignment === 'selaras' && dir) support.push('konteks timeframe besar selaras');
     if (ctx.alignment === 'berlawanan' && dir) oppose.push('konteks timeframe besar berlawanan');
 
+    // v36: section "Rezim pasar" dihapus atas perintah user 21 Des 2026;
+    // hitungan rezim tetap dipakai internal (support/oppose/keraguan).
     if (regime) {
-      var rg = ['Rezim pasar: ' + regime.regime + ' — efisiensi gerak 20 bar ' +
-        fmt(regime.efficiency, 2) +
-        (regime.emaGapAtr != null ? ', jarak EMA20/50 ' + fmt(regime.emaGapAtr, 2) + '× ATR' : '') +
-        (regime.emaSlopeAtr != null ? ', kemiringan EMA20 ' + fmt(regime.emaSlopeAtr, 3) + '× ATR/bar' : '') +
-        (regime.atrPercentile != null ? ', ATR di persentil ' + regime.atrPercentile + ' riwayatnya' : '') +
-        ', Bollinger ' + regime.bollingerState + '.',
-        'Implikasi rezim: ' + regime.implication];
-      sec('regime', 'Rezim pasar', rg);
       if (dir && regime.regime === 'tren' &&
           ((buy && a.trend === 'naik') || (!buy && a.trend === 'turun'))) {
         support.push('rezim tren searah bacaan');
@@ -3360,10 +3354,6 @@
       if (regime.regime === 'ekspansi volatilitas') {
         doubts.push('Volatilitas sedang ekspansi — wick panjang rawan menyentuh ' +
           'invalidasi sebelum arah terbukti.');
-      }
-      if (regime.bollingerState === 'squeeze') {
-        rg.push('Bollinger squeeze: volatilitas terkompresi, biasanya mendahului ' +
-          'ekspansi — arah ekspansinya belum ditentukan squeeze itu sendiri.');
       }
     }
 
@@ -3629,7 +3619,7 @@
         fmt(liq.above.price) + ' membuka bacaan naik, close menembus ' +
         fmt(liq.below.price) + ' membuka bacaan turun.');
     }
-    sec('synthesis', 'Sintesis akhir', syn);
+    // v36: section "Sintesis akhir" dihapus atas perintah user 21 Des 2026.
 
     return { tf: a.tf, sections: sections, context: ctx, premiumDiscount: pd,
       liquidity: liq, drawnLevels: drawn, lastBreak: brk, plan: a.plan || null,
@@ -3994,16 +3984,8 @@
       newSecs.topdown = put('topdown', 'Top-down per timeframe',
         topdown.missing.length ? ['Data ' + topdown.missing.join(', ') + ' tidak tersedia — baris itu tidak ikut dibaca.'] : [],
         { table: { header: ['TF', 'Struktur', 'Tren EMA', dir ? 'Terhadap ' + dir : 'Arah'], rows: topdown.rows } });
-      var lv = [];
-      function lvLine(l, sideLabel) {
-        return sideLabel + ' ' + fmt(l.price) + ' (' + (l.dist >= 0 ? '+' : '−') + fmt(Math.abs(l.dist)) +
-          ' = ' + l.distAtr.toFixed(1) + '× ATR) — ' + l.tags.join(' + ') +
-          (l.tags.length >= 2 ? '  ⟵ konfluensi ' + l.strength : '');
-      }
-      levels.above.slice().reverse().forEach(function (l, k2, arr) { lv.push(lvLine(l, 'Atas')); });
-      lv.push('▶ Harga sekarang ' + fmt(price) + ' (ATR14 ' + fmt(atrV) + ')');
-      levels.below.forEach(function (l) { lv.push(lvLine(l, 'Bawah')); });
-      newSecs.levels = put('levels', 'Peta level (konfluensi, 3 atas / 3 bawah)', lv);
+      // v36: section "Peta level" dihapus atas perintah user 21 Des 2026;
+      // data levels tetap dipakai internal skenario/pullback.
       var mk = ['Sesi saat candle close acuan: ' + session.name + ' (' + session.wib + ') — ' + session.note];
       if (a.volatility) mk.push('Volatilitas: rezim ' + a.volatility.regime + ' (ATR14 ' + fmt(atrV) + ').');
       news.items.forEach(function (t) {
@@ -4014,9 +3996,16 @@
     if (!dir) {
       var auditSec0 = audit.length ? put('audit', 'Catatan konsistensi', audit) : null;
       var ix = find('ctx');
-      var rest = [newSecs.topdown, newSecs.levels, newSecs.market, auditSec0].filter(Boolean);
+      var rest = [newSecs.topdown, newSecs.market, auditSec0].filter(Boolean);
       // ganti ctx lama dengan tabel top-down; section v24 lain
-      // (rezim/momentum/struktur/sesi/sintesis) tetap dipertahankan.
+      // (momentum/struktur/sesi) tetap dipertahankan. Section yang
+      // dihapus v36 (rezim/sintesis) disaring defensif bila snapshot
+      // lama masih membawanya.
+      sections = sections.filter(function (x) {
+        return x.kind !== 'regime' && x.kind !== 'synthesis' &&
+          x.kind !== 'levels' && x.kind !== 'changes';
+      });
+      d.sections = sections;
       if (ix >= 0) sections.splice.apply(sections, [ix, 1].concat(rest));
       else sections.push.apply(sections, rest);
       d.report = report;
@@ -4042,7 +4031,7 @@
     var opposes = ledger.filter(function (x) { return x.w < 0; }).sort(function (x, y) { return x.w - y.w; });
     function tag(w) { return '[' + (w > 0 ? '+' : '−') + Math.abs(w) + ']'; }
 
-    // -- Ringkasan + grade (ringkas: 4 baris pendek; detail ada di "Detail faktor")
+    // -- Ringkasan + grade (ringkas: 4 baris pendek)
     function shortOf(x) {
       var pos = x.w > 0;
       var M = {
@@ -4127,37 +4116,30 @@
       sc.push('R:R skenario ≈ ' + rr.toFixed(1) + ':1 (reward ' + fmt(reward) + ' ke ' + fmt(targetPrice) + ' vs risiko ' + fmt(inval.usedDist) +
         ' ke invalidasi realistis)' + (rr < 1 ? ' — di bawah 1, secara struktur kurang menarik; tunggu harga lebih dekat ke area dukung.' : '.'));
     }
-    sc.push('Plan terfilter dan panah di chart tetap memakai definisi backtest aslinya (M5 target 2R, M15 likuiditas terdekat, M30/H1/H4 target 1,5R; invalidasi sesuai definisi tiap TF) — laporan/grade ini tidak mengubah plan, sinyal, maupun paper.');
+    sc.push('Plan terfilter dan panah di chart tetap memakai definisi backtest aslinya (M5 target 2R, M15 likuiditas terdekat, M30/H1/H4 target 1,5R; invalidasi sesuai definisi tiap TF) — laporan/grade ini tidak mengubah plan maupun sinyal.');
     var scen = put('scen', 'Skenario if/then & invalidasi realistis', sc);
 
-    // -- Apa yang mengubah pandangan
-    var ch = [];
-    opposes.slice(0, 3).forEach(function (x) { if (x.fix) ch.push('Menguatkan bacaan (' + (LEDGER_NAMES[x.key] || x.key) + '): ' + x.fix + '.'); });
-    supports.slice(0, 2).forEach(function (x) { if (x.brk) ch.push('Melemahkan bacaan (' + (LEDGER_NAMES[x.key] || x.key) + '): ' + x.brk + '.'); });
-    ch.push('Membatalkan bacaan: close ' + (buy ? 'di bawah ' : 'di atas ') + fmt(inval.used) + '.');
-    if (news.risk === 'info' && news.nearest) ch.push('Berita ' + news.nearest.name + ' (' + wibClock(news.nearest.t) + ') bisa membalik suasana — nilai ulang sesudah rilis.');
-    var changes = put('changes', 'Apa yang mengubah pandangan', ch);
+    // v36: section "Apa yang mengubah pandangan" dihapus atas perintah user 21 Des 2026.
 
-    // -- Keraguan & kontradiksi (menggantikan keraguan lama; ledger sudah mencakup semuanya)
-    var db = supports.map(function (x) { return 'Mendukung ' + tag(x.w) + ': ' + x.label + '.'; })
-      .concat(opposes.map(function (x) { return 'Menentang ' + tag(x.w) + ': ' + x.label + '.'; }));
-    if (!opposes.length) db.push('Tidak ada penentang menonjol dari konteks TF besar, struktur, likuiditas, sesi, maupun berita saat ini.');
-    var doubt = put('doubt', 'Detail faktor (mendukung & menentang)', db);
+    // v36: section "Detail faktor (mendukung & menentang)" dihapus atas
+    // perintah user 21 Des 2026; ringkasan tetap menyebut pendukung/penentang.
     if (inval.nearTight) audit.push('Invalidasi swing terdekat di dalam noise (' + (inval.nearDist / atrV).toFixed(1) + '× ATR) — R:R dari swing itu menyesatkan, dipakai invalidasi realistis ' + fmt(inval.used) + '.');
     var auditSec = audit.length ? put('audit', 'Catatan konsistensi', audit) : null;
 
-    // -- rakit ulang urutan: ringkasan, top-down, peta, skenario, perubahan, pasar, struktur, elliott, audit, keraguan
+    // -- rakit ulang urutan: ringkasan, top-down, skenario, pasar, momentum, struktur, sesi, elliott, audit
     var filteredIdx = find('filtered');
     var filtered = filteredIdx >= 0 ? sections[filteredIdx] : null;
     function keep(kind) { var i2 = find(kind); return i2 >= 0 ? sections[i2] : null; }
     var out = [];
     if (filtered) out.push(filtered);
-    // Urutan laporan Claude + section dalam v24 dipertahankan
-    // (rezim/momentum/sesi/sintesis tidak dibuang). 'why'/'ctx'/'plan'
-    // lama digantikan ringkasan/tabel top-down/skenario di atas.
-    [summary, newSecs.topdown, newSecs.levels, scen, changes, newSecs.market,
-     keep('regime'), keep('momentum'), keep('struct'), keep('session'),
-     keep('elliott'), keep('synthesis'), auditSec, doubt]
+    // Urutan laporan Claude + section dalam v24 dipertahankan, kecuali
+    // lima section yang dihapus v36 atas perintah user 21 Des 2026
+    // (peta level, rezim pasar, sintesis akhir, detail faktor, apa yang
+    // mengubah pandangan). 'why'/'ctx'/'plan' lama digantikan
+    // ringkasan/tabel top-down/skenario di atas.
+    [summary, newSecs.topdown, scen, newSecs.market,
+     keep('momentum'), keep('struct'), keep('session'),
+     keep('elliott'), auditSec]
       .forEach(function (x) { if (x) out.push(x); });
     d.sections = out;
     d.report = report;
@@ -4968,17 +4950,17 @@
     function refreshDisclaimer() {
       disclaimer.textContent =
       'Analisa teknikal otomatis untuk edukasi, bukan rekomendasi investasi. Sinyal zona BR1/BR2 M1/M5 ' +
-      'memakai zona EA yang sama dengan dashboard; sinyal entri plan terfilter M5/M15/M30/H1/H4 adalah kandidat edge ' +
-      'yang sedang diuji paper. Pola wedge/triangle/channel/Wolfe hanya info deskriptif, ' +
+      'memakai zona EA yang sama dengan dashboard; sinyal entri plan terfilter M5/M15/M30/H1/H4 adalah kandidat edge. ' +
+      'Pola wedge/triangle/channel/Wolfe hanya info deskriptif, ' +
       'bukan sumber sinyal zona, dan skor pola bukan probabilitas menang. Harmonic pattern juga hanya info area reaksi, ' +
       'bukan jaminan pantulan/sinyal. Sinyal hanya muncul bila skor sinyal di atas 70/100 ' +
       '(skor kualitas setup, bukan probabilitas menang). Sinyal zona hanya di M1 dan M5. ' +
-      'Target 1R adalah referensi, bukan janji. Statistik paper plan terfilter M5/M15/M30/H1/H4 tampil terpisah di Trade Performance (satuan R, bukan P/L asli). ' +
+      'Target 1R adalah referensi, bukan janji. Statistik plan terfilter M5/M15/M30/H1/H4 tampil di Trade Performance (satuan R). ' +
       'Zona BR1/BR2 hanya ditampilkan di chart M1 dan M5. ' +
       'Analisa dihitung hanya dari candle yang sudah close; candle berjalan hanya info harga. ' +
       'Plan dikunci dari titik awal terbentuknya (dipindai mundur saat klik Analisa AI) sampai target/invalidasi kena atau timeout 96 bar sejak awal; klik lagi mencari plan aktif terbaru dari awalnya. ' +
       (state.symbol === 'BTCUSD'
-        ? 'BTCUSD: plan terfilter memakai aturan dari emas, belum teruji di BTC, uji paper; zona BTC M1/M5 hanya dari EA zona chart BTCUSD. '
+        ? 'BTCUSD: plan terfilter memakai aturan dari emas, belum terbukti di BTC; zona BTC M1/M5 hanya dari EA zona chart BTCUSD. '
         : '') +
       'Selalu pakai manajemen risiko.';
     }
@@ -4990,7 +4972,7 @@
 
     function setSource(label, isWarn) {
       if (label && state.symbol === 'BTCUSD' &&
-          label.indexOf('belum teruji di BTC') < 0) {
+          label.indexOf('belum terbukti di BTC') < 0) {
         label += ' Plan terfilter BTCUSD: ' + BTC_UNTESTED_NOTE + '.';
       }
       state.sourceLabel = label;
@@ -7108,8 +7090,8 @@
         'investasi dan bukan probabilitas menang. Sinyal entri plan terfilter hanya aktif ' +
         'sesudah candle konfirmasi lolos; labelnya tetap ' +
         (state.symbol === 'BTCUSD'
-          ? 'aturan dari emas, belum teruji di BTC, uji paper'
-          : 'kandidat edge yang sedang diuji paper') + '.</p></div>';
+          ? 'aturan dari emas, belum terbukti di BTC'
+          : 'kandidat edge') + '.</p></div>';
       if (a.deep) {
         return head + analysisSectionsHtml(a.deep.sections) + foot;
       }
@@ -7244,8 +7226,8 @@
           return '<li><span>' + esc(r[0]) + '</span><span>' + esc(r[1]) + '</span></li>';
         }).join('') + '</ul>' +
         '<p>' + (state.symbol === 'BTCUSD'
-          ? 'Aturan dari emas, belum teruji di BTC, uji paper — bukan edge terbukti di BTC.'
-          : 'Kandidat edge, sedang diuji paper — bukan edge terbukti.') +
+          ? 'Aturan dari emas, belum terbukti di BTC.'
+          : 'Kandidat edge — bukan edge terbukti.') +
         ' Keluar sesuai plan: ' +
         (buy ? 'sentuh di bawah ' : 'sentuh di atas ') + '<b>' + fmt(sig.invalidation) +
         '</b> (invalidasi) = stop; target <b>' + fmt(sig.target) + '</b> kena = selesai; timeout 96 bar. ' +

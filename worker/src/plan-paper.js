@@ -50,6 +50,24 @@
 // Mesin analisa: ai-analyst-engine.js (salinan frontend/js/ai-analyst.js,
 // satu sumber kebenaran — lihat header file itu).
 //
+// v33 notifikasi sinyal (permintaan eksplisit user 21 Des 2026):
+// transisi WAITING_CONFIRM -> OPEN (lolos filter + konfirmasi)
+// mengirim push sekali per simbol+TF+decision_t ke subscriber yang
+// sama dengan alert zona. Klaim atomik signal_notified_at sebelum
+// kirim (at-most-once; cron ulang/restart tidak mengirim ulang),
+// sinyal OPEN lama ditandai saat kolom ditambah (tidak retroaktif),
+// menunggu saja tidak notif, sinyal yang sudah tertutup dalam
+// catch-up yang sama tidak dinotif basi. Kegagalan push diisolasi,
+// paper tidak gagal. Biaya D1 per sinyal: 1 update klaim + 1 upsert
+// push_last + baca push_subs (sebesar jumlah subscriber, sama
+// seperti alert zona); frekuensi sinyal kandidat ~20/bln/TF/simbol
+// (M5 ~96/bln) = orde ratusan writes/bulan, bukan per menit.
+// v37 cakupan notif (perintah user 21 Des 2026): BTCUSD hanya
+// M15/M30/H1/H4 yang di-push, BTCUSD M5 TIDAK dinotif. XAUUSD tetap
+// M5-M30/H1/H4 semua. Hanya gerbang push: sinyal BTC M5 tetap tampil
+// panel/chart, paper + statistik tetap dicatat. Klaim dedupe tetap
+// ditulis untuk BTC M5 agar tidak terkirim retroaktif belakangan.
+//
 // v22 hemat D1 row reads (17 Des 2026 D1 kena limit 5 jt rows/hari):
 // cron tetap tiap menit (push), tetapi paper hanya diproses pada
 // menit sesudah batas close TF-nya (M5 tiap 5 mnt, M15 15, M30 30,
@@ -59,6 +77,7 @@
 // dipangkas ke kebutuhan nyata (360 bar TF + 250 bar konteks).
 
 import './ai-analyst-engine.js';
+import { notifyFilteredSignals } from './push-alerts.js';
 
 const DB_BINDING = 'DB';
 export const PAPER_SYMBOLS = ['XAUUSD', 'BTCUSD'];
@@ -161,6 +180,7 @@ async function migratePlanPaperTables(db) {
         'entry_price REAL, exit_t INTEGER, exit_price REAL, ' +
         'outcome TEXT, gross_r REAL, net_r REAL, ' +
         'created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, ' +
+        'signal_notified_at INTEGER, ' +
         'UNIQUE(symbol, tf, decision_t))'
     ),
     db.prepare(
@@ -181,10 +201,19 @@ async function migratePlanPaperTables(db) {
     entry_price: 'REAL', exit_t: 'INTEGER', exit_price: 'REAL',
     outcome: 'TEXT', gross_r: 'REAL', net_r: 'REAL',
     created_at: 'INTEGER DEFAULT 0', updated_at: 'INTEGER DEFAULT 0',
+    signal_notified_at: 'INTEGER',
   };
   for (const [col, type] of Object.entries(expected)) {
     if (!existing.has(col)) {
       await db.prepare(`ALTER TABLE plan_paper ADD COLUMN ${col} ${type}`).run();
+      if (col === 'signal_notified_at') {
+        // v33: sinyal yang sudah OPEN sebelum fitur ini ada tidak
+        // dinotif retroaktif — tandai seolah sudah dinotif.
+        await db.prepare(
+          "UPDATE plan_paper SET signal_notified_at = ?1 " +
+          "WHERE status = 'OPEN' AND signal_notified_at IS NULL"
+        ).bind(Date.now()).run();
+      }
     }
   }
   // v22: index agar getActive + statistik tidak memindai seluruh tabel.
@@ -193,6 +222,8 @@ async function migratePlanPaperTables(db) {
       'ON plan_paper (symbol, tf, status, decision_t)',
     'CREATE INDEX IF NOT EXISTS idx_plan_paper_stats ' +
       'ON plan_paper (symbol, decision_t)',
+    'CREATE INDEX IF NOT EXISTS idx_plan_paper_history ' +
+      'ON plan_paper (symbol, status, exit_t)',
   ]) {
     try { await db.prepare(sql).run(); } catch (_) { /* jangan jatuhkan cron */ }
   }
@@ -275,8 +306,10 @@ async function setState(db, symbol, tf, lastProcessedT, now) {
 async function getActive(db, symbol, tf) {
   return db
     .prepare(
-      'SELECT id, symbol, tf, decision_t, direction, status, target, ' +
-        'invalidation, entry_t, entry_price FROM plan_paper ' +
+      'SELECT id, symbol, tf, decision_t, direction, status, plan_price, ' +
+        'target, invalidation, swing_invalidation, entry_t, entry_price, ' +
+        'signal_notified_at ' +
+        'FROM plan_paper ' +
         'WHERE symbol = ?1 AND tf = ?2 ' +
         "AND status IN ('WAITING_CONFIRM', 'OPEN') " +
         'ORDER BY decision_t ASC LIMIT 1'
@@ -309,10 +342,26 @@ async function advanceActive(db, row, bars, now) {
   let status = row.status;
   let entryT = row.entry_t;
   let entryPrice = row.entry_price;
+  // v33: terisi hanya pada transisi menunggu -> OPEN di panggilan ini.
+  let openedSignal = null;
 
   if (status === 'WAITING_CONFIRM') {
     const decisionIdx = idxByT.get(row.decision_t);
-    if (decisionIdx == null) return { done: false, cursorT: row.decision_t };
+    if (decisionIdx == null) {
+      // Bar keputusan sudah di luar jendela baca (cron lama mati):
+      // jangan macet WAITING selamanya — batalkan no-confirm bila
+      // jendela konfirmasi jelas sudah lewat menurut bar terakhir.
+      const lastBar = bars[bars.length - 1];
+      const wait = CONFIRM_WAIT_BY_TF[row.tf] || 3;
+      if (lastBar && lastBar.t > row.decision_t + wait * TF_MS[row.tf]) {
+        await updateRow(db, row.id, {
+          status: 'CANCELLED', outcome: 'NO_CONFIRM',
+          exit_t: lastBar.t, exit_price: lastBar.c,
+        }, now);
+        return { done: true, cursorT: lastBar.t, openedSignal };
+      }
+      return { done: false, cursorT: row.decision_t, openedSignal };
+    }
     const confirmWait = CONFIRM_WAIT_BY_TF[row.tf] || 3;
     for (let j = decisionIdx + 1;
       j <= Math.min(decisionIdx + confirmWait, bars.length - 1); j++) {
@@ -340,6 +389,10 @@ async function advanceActive(db, row, bars, now) {
         status = 'OPEN';
         entryT = b.t;
         entryPrice = b.c;
+        openedSignal = { id: row.id, symbol: row.symbol, tf: row.tf,
+          decision_t: row.decision_t, direction: row.direction,
+          entry_t: entryT, entry_price: entryPrice,
+          target: row.target, invalidation: row.invalidation };
         await updateRow(db, row.id, {
           status: 'OPEN', entry_t: entryT, entry_price: entryPrice,
         }, now);
@@ -360,7 +413,25 @@ async function advanceActive(db, row, bars, now) {
 
   // OPEN: evaluasi target/invalidasi/timeout dari bar sesudah entry.
   const entryIdx = idxByT.get(entryT);
-  if (entryIdx == null) return { done: false, cursorT: row.decision_t };
+  if (entryIdx == null) {
+    // Entry di luar jendela baca + timeout 96 bar sudah lewat:
+    // tutup TIMEOUT di close bar terakhir, jangan macet OPEN
+    // selamanya di statistik (bug status terbuka basi).
+    const lastBar = bars[bars.length - 1];
+    if (lastBar && entryT != null &&
+        lastBar.t >= entryT + TIMEOUT_BARS * TF_MS[row.tf]) {
+      const risk0 = Math.abs(entryPrice - row.invalidation);
+      const grossR = risk0 > 0
+        ? (buy ? lastBar.c - entryPrice : entryPrice - lastBar.c) / risk0 : 0;
+      await updateRow(db, row.id, {
+        status: 'CLOSED', outcome: 'TIMEOUT', exit_t: lastBar.t,
+        exit_price: lastBar.c, gross_r: grossR,
+        net_r: grossR - (risk0 > 0 ? cost / risk0 : 0),
+      }, now);
+      return { done: true, cursorT: lastBar.t };
+    }
+    return { done: false, cursorT: row.decision_t };
+  }
   const risk = Math.abs(entryPrice - row.invalidation);
   const last = Math.min(entryIdx + TIMEOUT_BARS, bars.length - 1);
   for (let i = entryIdx + 1; i <= last; i++) {
@@ -376,7 +447,7 @@ async function advanceActive(db, row, bars, now) {
         exit_price: hitInv ? row.invalidation : row.target,
         gross_r: grossR, net_r: grossR - cost / risk,
       }, now);
-      return { done: true, cursorT: b.t };
+      return { done: true, cursorT: b.t, openedSignal };
     }
     if (i === entryIdx + TIMEOUT_BARS) {
       const grossR = (buy ? b.c - entryPrice : entryPrice - b.c) / risk;
@@ -384,24 +455,47 @@ async function advanceActive(db, row, bars, now) {
         status: 'CLOSED', outcome: 'TIMEOUT', exit_t: b.t,
         exit_price: b.c, gross_r: grossR, net_r: grossR - cost / risk,
       }, now);
-      return { done: true, cursorT: b.t };
+      return { done: true, cursorT: b.t, openedSignal };
     }
   }
-  return { done: false, cursorT: row.decision_t };
+  return { done: false, cursorT: row.decision_t, openedSignal };
 }
 
-async function processTf(db, symbol, tf, now) {
+/* v37 gerbang cakupan notif mapping: BTCUSD M5 tidak di-push
+   (perintah user 21 Des 2026, BTC hanya M15 ke atas); XAUUSD semua
+   TF M5-H4 tetap. Hanya push yang digerbang — paper/statistik/
+   panel sinyal BTC M5 tidak berubah. */
+export function filteredNotifyAllowed(symbol, tf) {
+  return !(normalizePaperSymbol(symbol) === 'BTCUSD' && tf === 'M5');
+}
+
+/* v33 klaim notif sekali per sinyal: update hanya bila belum pernah
+   diklaim. Mengembalikan true bila panggilan ini yang mengklaim. */
+async function claimSignalNotification(db, signal, now) {
+  const res = await db.prepare(
+    'UPDATE plan_paper SET signal_notified_at = ?1 ' +
+    'WHERE id = ?2 AND signal_notified_at IS NULL'
+  ).bind(now, signal.id).run();
+  return Boolean(res && res.meta && res.meta.changes === 1);
+}
+
+async function processTf(db, symbol, tf, now, notifyQueue) {
   const dur = TF_MS[tf];
   // H4 di-resample dari H1 (EA tidak mengirim H4); v22 ambil 1.600
   // candle H1 = 400 bar H4 (jendela 240 + timeout 96 + margin) dan
   // ~66 bar D1 untuk konteks. H1 memakai jendela utama 360.
   const needH1 = tf === 'H1' || tf === 'H4';
+  // v32: H1 juga ambil 1.600 bar H1 agar konteks H4 = 240 bar sama
+  // seperti frontend/backtest (dulu 360 H1 = konteks H4 hanya ~90
+  // bar, keselarasan H4 bisa beda dari panel). Biaya +1.240 baris
+  // baca/jam/simbol, jauh di bawah limit. Bar utama H1 tetap 360
+  // terakhir dari fetch yang sama.
   const h1 = needH1
-    ? await fetchCandles(db, symbol, 'H1', tf === 'H4' ? H1_FOR_H4_BARS : MAIN_BARS)
+    ? await fetchCandles(db, symbol, 'H1', H1_FOR_H4_BARS)
     : null;
-  // H1 memakai fetch yang sama (hemat D1, tidak baca dua kali).
   const all = tf === 'H4' ? resample(h1, 240)
-    : tf === 'H1' ? h1 : await fetchCandles(db, symbol, tf);
+    : tf === 'H1' ? h1.slice(-MAIN_BARS)
+    : await fetchCandles(db, symbol, tf);
   const bars = all.filter((b) => b.t + dur <= now); // hanya bar close
   if (bars.length < WINDOW) return { symbol, tf, skipped: 'candle kurang' };
 
@@ -427,6 +521,22 @@ async function processTf(db, symbol, tf, now) {
     const active = await getActive(db, symbol, tf);
     if (active) {
       const adv = await advanceActive(db, active, bars, now);
+      if (adv.openedSignal) {
+        // Klaim dulu (dedupe keras). Sinyal yang dalam catch-up yang
+        // sama sudah tertutup tidak dinotif basi; yang masih OPEN
+        // masuk antrean push runPlanPaper (digabung bila >1).
+        // v37: BTCUSD M5 tetap diklaim (agar tidak retroaktif) tetapi
+        // tidak masuk antrean push.
+        try {
+          const claimed = await claimSignalNotification(db, adv.openedSignal, now);
+          if (claimed && !adv.done && notifyQueue &&
+              filteredNotifyAllowed(symbol, tf)) {
+            notifyQueue.push(adv.openedSignal);
+          }
+        } catch (e) {
+          console.log('PLAN PAPER NOTIF CLAIM ERROR:', e && e.message);
+        }
+      }
       if (!adv.done) break;
       cursor = Math.max(cursor, adv.cursorT);
       await setState(db, symbol, tf, cursor, now);
@@ -496,10 +606,28 @@ export async function runPlanPaper(env, nowMs) {
   if (!due.length) return [];
   await ensurePlanPaperTables(db);
   const out = [];
-  // Kedua simbol pada batas TF yang sama; state/paper terpisah per
-  // simbol+TF di D1 (UNIQUE(symbol,tf,decision_t)).
-  for (const symbol of PAPER_SYMBOLS) {
-    for (const tf of due) out.push(await processTf(db, symbol, tf, now));
+  const notifyQueue = [];
+  try {
+    // Kedua simbol pada batas TF yang sama; state/paper terpisah per
+    // simbol+TF di D1 (UNIQUE(symbol,tf,decision_t)).
+    for (const symbol of PAPER_SYMBOLS) {
+      for (const tf of due) {
+        out.push(await processTf(db, symbol, tf, now, notifyQueue));
+      }
+    }
+  } finally {
+    // v33: satu push per cron (digabung bila beberapa sinyal muncul
+    // bersamaan, push_last hanya satu baris). Gagal push tidak
+    // menggagalkan paper/cron.
+    if (notifyQueue.length) {
+      try {
+        const push = await notifyFilteredSignals(env, db, notifyQueue, now);
+        out.push({ push });
+      } catch (e) {
+        console.log('PLAN PAPER PUSH ERROR:', e && e.message);
+        out.push({ push: { error: String(e && e.message || e) } });
+      }
+    }
   }
   return out;
 }
@@ -538,8 +666,8 @@ export function computePlanPaperStats(rows, symbol) {
     .sort((a, b) => a.decision_t - b.decision_t);
   return {
     label: sym === 'BTCUSD'
-      ? 'Plan terfilter BTCUSD — aturan dari emas, belum teruji di BTC, uji paper'
-      : 'Plan terfilter — kandidat edge, sedang diuji paper',
+      ? 'Plan terfilter BTCUSD — aturan dari emas, belum terbukti di BTC'
+      : 'Plan terfilter — kandidat edge',
     total: summarize(sorted),
     per_tf: {
       M5: summarize(sorted.filter((r) => r.tf === 'M5')),
@@ -588,7 +716,11 @@ export async function handlePlanPaperStats(request, env) {
 /* Agregat publik untuk panel Statistik Plan Terfilter (Paper).
    Hanya angka agregat satuan R — tanpa detail trade, level, atau
    harga. Tabel belum ada (Worker paper belum pernah jalan) = agregat
-   kosong, bukan error. */
+   kosong, bukan error.
+   v30 (permintaan user 20 Des 2026): baris M5 dihilangkan dari panel
+   dan total panel hanya M15/M30/H1/H4. Sinyal plan terfilter M5 di
+   chart + pencatatan paper internal M5 TIDAK dihapus, data lama
+   tidak dihapus; statistik internal (berkunci) tetap memuat M5. */
 function publicAggregate(stats, symbol) {
   const sym = normalizePaperSymbol(symbol || SYMBOL);
   const pick = (x) => ({
@@ -602,16 +734,15 @@ function publicAggregate(stats, symbol) {
     open: x.open,
   });
   return {
-    label: 'Statistik Plan Terfilter (Paper)',
+    label: 'Statistik Plan Terfilter',
     sublabel: sym === 'BTCUSD'
-      ? 'BTCUSD: aturan dari emas, belum teruji di BTC, uji paper — ' +
-        'hasil paper sesudah asumsi biaya spread BTC, bukan P/L asli'
-      : 'Kandidat edge M5/M15/M30/H1/H4 — hasil paper, bukan P/L asli',
+      ? 'BTCUSD: aturan dari emas, belum terbukti di BTC — ' +
+        'sesudah asumsi biaya spread BTC'
+      : 'Kandidat edge M15/M30/H1/H4',
     unit: 'R',
     cost_assumption_usd: COST_BY_SYMBOL[sym],
     total: pick(stats.total),
     per_tf: {
-      M5: pick(stats.per_tf.M5),
       M15: pick(stats.per_tf.M15),
       M30: pick(stats.per_tf.M30),
       H1: pick(stats.per_tf.H1),
@@ -662,14 +793,138 @@ export async function handlePlanPaperPublicStats(request, env) {
     if (/no such table/i.test(String(e && e.message || e))) return empty();
     throw e;
   }
+  // Total panel tanpa M5: hitung agregat publik dari baris non-M5 saja.
   const body = {
     ok: true, symbol,
-    ...publicAggregate(computePlanPaperStats(results || [], symbol), symbol),
+    ...publicAggregate(
+      computePlanPaperStats((results || []).filter((r) => r.tf !== 'M5'), symbol),
+      symbol),
   };
   if (dbForCache) {
     const bySymbol = publicStatsCacheByDb.get(dbForCache) || {};
     bySymbol[symbol] = { at: Date.now(), body };
     publicStatsCacheByDb.set(dbForCache, bySymbol);
   }
+  return json(body, 200, { 'Cache-Control': 'public, max-age=300' });
+}
+
+/* Sinyal plan terfilter aktif per simbol+TF untuk panel/chart
+   (v32, bug 20 Des 2026: statistik "H1 1 terbuka" tetapi panel
+   tidak menampilkan SINYAL PLAN TERFILTER karena frontend menebak
+   ulang dari candle dan hasilnya beda dari paper server). Level
+   ini memang yang ditampilkan kartu sinyal ke member; hanya baris
+   WAITING_CONFIRM/OPEN, tanpa histori/detail trade lain. */
+export async function handlePlanPaperActive(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+  if (request.method !== 'GET') {
+    return json({ ok: false, error: 'method not allowed' }, 405);
+  }
+  const symbol = symbolParam(request);
+  if (!symbol) return json({ ok: false, error: SYMBOL_ERROR }, 400);
+  const tf = String(new URL(request.url).searchParams.get('tf') || '')
+    .toUpperCase();
+  if (!TFS.includes(tf)) {
+    return json({ ok: false, error: 'tf tidak didukung (M5/M15/M30/H1/H4)' }, 400);
+  }
+  const db = env[DB_BINDING];
+  if (!db) return json({ ok: true, symbol, tf, active: null });
+  let row = null;
+  try {
+    row = await getActive(db, symbol, tf);
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message || e))) {
+      return json({ ok: true, symbol, tf, active: null });
+    }
+    throw e;
+  }
+  const active = row ? {
+    state: row.status === 'OPEN' ? 'active' : 'waiting',
+    symbol: row.symbol, tf: row.tf, direction: row.direction,
+    decisionT: row.decision_t, planPrice: row.plan_price,
+    target: row.target, invalidation: row.invalidation,
+    swingInvalidation: row.swing_invalidation,
+    entry: row.entry_price, entryT: row.entry_t,
+    confirmWaitBars: CONFIRM_WAIT_BY_TF[row.tf] || 3,
+    targetLabel: row.tf === 'M5' ? '2R'
+      : row.tf === 'M15' ? 'likuiditas terdekat' : '1,5R',
+    source: 'server',
+  } : null;
+  return json({ ok: true, symbol, tf, active }, 200,
+    { 'Cache-Control': 'public, max-age=30' });
+}
+
+/* Histori publik sinyal terfilter selesai untuk kalender Trade
+   Performance (v38 launch, keputusan user 21 Des 2026: kalender
+   isinya sinyal terfilter saja sesuai harinya). Hanya sinyal
+   CLOSED M15/M30/H1/H4 (samakan panel statistik, M5 tidak tampil),
+   dikelompokkan frontend per hari WIB tanggal selesai (exit_t).
+   Field tampil saja. Query rentang exit_t terindeks + cache
+   memori 5 menit per simbol+bulan (hemat D1). */
+const publicHistoryCacheByDb = new WeakMap();
+const WIB_MS = 7 * 60 * 60 * 1000;
+export function wibDayKey(ms) {
+  const d = new Date(Number(ms) + WIB_MS);
+  return d.getUTCFullYear() + '-' +
+    String(d.getUTCMonth() + 1).padStart(2, '0') + '-' +
+    String(d.getUTCDate()).padStart(2, '0');
+}
+export async function handlePlanPaperPublicHistory(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+  if (request.method !== 'GET') {
+    return json({ ok: false, error: 'method not allowed' }, 405);
+  }
+  const symbol = symbolParam(request);
+  if (!symbol) return json({ ok: false, error: SYMBOL_ERROR }, 400);
+  const monthParam = String(new URL(request.url).searchParams.get('month') || '');
+  const m = monthParam.match(/^(\d{4})-(\d{2})$/);
+  const nowWib = new Date(Date.now() + WIB_MS);
+  const year = m ? Number(m[1]) : nowWib.getUTCFullYear();
+  const month = m ? Number(m[2]) : nowWib.getUTCMonth() + 1;
+  if (!(month >= 1 && month <= 12) || !(year >= 2020 && year <= 2100)) {
+    return json({ ok: false, error: 'month tidak valid (YYYY-MM)' }, 400);
+  }
+  const monthKey = year + '-' + String(month).padStart(2, '0');
+  const startMs = Date.UTC(year, month - 1, 1) - WIB_MS;
+  const endMs = Date.UTC(year, month, 1) - WIB_MS;
+  const db = env[DB_BINDING];
+  const cacheKey = symbol + '|' + monthKey;
+  const cacheByKey = db && publicHistoryCacheByDb.get(db);
+  const cached = cacheByKey && cacheByKey[cacheKey];
+  if (cached && Date.now() - cached.at < PUBLIC_STATS_TTL_MS) {
+    return json(cached.body, 200, { 'Cache-Control': 'public, max-age=300' });
+  }
+  const empty = { ok: true, symbol, month: monthKey, unit: 'R', signals: [] };
+  if (!db) return json(empty, 200, { 'Cache-Control': 'public, max-age=300' });
+  let results;
+  try {
+    ({ results } = await db.prepare(
+      'SELECT tf, direction, entry_price, invalidation, target, ' +
+        'outcome, net_r, exit_t FROM plan_paper ' +
+        "WHERE symbol = ?1 AND status = 'CLOSED' " +
+        "AND tf IN ('M15','M30','H1','H4') " +
+        'AND exit_t >= ?2 AND exit_t < ?3 ORDER BY exit_t ASC'
+    ).bind(symbol, startMs, endMs).all());
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message || e))) {
+      return json(empty, 200, { 'Cache-Control': 'public, max-age=300' });
+    }
+    throw e;
+  }
+  const body = {
+    ok: true, symbol, month: monthKey, unit: 'R',
+    signals: (results || []).map((r) => ({
+      symbol, tf: r.tf, direction: r.direction,
+      entry: r.entry_price, stop: r.invalidation, target: r.target,
+      outcome: r.outcome, net_r: r.net_r, exit_t: r.exit_t,
+      day: wibDayKey(r.exit_t),
+    })),
+  };
+  const byKey = publicHistoryCacheByDb.get(db) || {};
+  byKey[cacheKey] = { at: Date.now(), body };
+  publicHistoryCacheByDb.set(db, byKey);
   return json(body, 200, { 'Cache-Control': 'public, max-age=300' });
 }

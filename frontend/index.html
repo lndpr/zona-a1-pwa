@@ -1648,6 +1648,11 @@ img,iframe,video,canvas,svg{max-width:100%}
 .a1-zones-controls{flex-wrap:wrap}
 .a1-za-toast.info{--c:#42d9ed}
 @media(max-width:620px){.a1-zones-controls{width:100%}.a1-zones-controls select,.a1-zones-controls button{flex:1 1 auto}}
+.a1-cal-detail{margin-top:14px;border:1px solid var(--line);border-radius:14px;padding:14px}
+.a1-cal-detail h4{margin:0 0 10px;font-size:12px;letter-spacing:.6px}
+.a1-cal-row{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid rgba(148,163,184,.14);font-size:11px}
+.a1-cal-row:first-of-type{border-top:none}
+.a1-cal-row .r-pos{color:var(--green);font-weight:800}.a1-cal-row .r-neg{color:var(--red);font-weight:800}
 </style>
 <style id="a1-equity-css">
 .day .pnl{display:block;font-size:11px;font-weight:900;letter-spacing:-.2px;font-variant-numeric:tabular-nums}
@@ -1694,7 +1699,7 @@ img,iframe,video,canvas,svg{max-width:100%}
   </a>
 
   <nav class="a1-main-nav" aria-label="Main navigation">
-   <a class="a1-nav-link active" href="index.html#home"><i class="fa-solid fa-house"></i><span>Dashboard</span></a><a class="a1-nav-link" href="index.html#signals"><i class="fa-solid fa-bolt"></i><span>Signals</span></a><a class="a1-nav-link" href="index.html#intelligence"><i class="fa-solid fa-microchip"></i><span>Intelligence</span></a><a class="a1-nav-link" href="index.html#matary-insight"><i class="fa-solid fa-circle-info"></i><span>MATARY INSIGHT</span></a><a class="a1-nav-link" href="ebook.html"><span>E-Book</span></a><a class="a1-nav-link rebate-link" href="index.html#a1IndicatorAccess"><i class="fa-solid fa-toolbox"></i><span>Tools A1</span></a>
+   <a class="a1-nav-link active" href="index.html#home"><i class="fa-solid fa-house"></i><span>Dashboard</span></a><a class="a1-nav-link" href="index.html#signals"><i class="fa-solid fa-bolt"></i><span>Signals</span></a><a class="a1-nav-link" href="index.html#intelligence"><i class="fa-solid fa-microchip"></i><span>Intelligence</span></a><a class="a1-nav-link" href="index.html#matary-insight"><i class="fa-solid fa-circle-info"></i><span>MATARY INSIGHT</span></a><a class="a1-nav-link" href="ebook.html"><span>E-Book</span></a>
   </nav>
 <button class="a1-mobile-toggle" id="a1MobileToggle" type="button"
     aria-label="Open navigation menu" aria-expanded="false">
@@ -1718,7 +1723,7 @@ img,iframe,video,canvas,svg{max-width:100%}
   <a href="index.html#signals"><i class="fa-solid fa-bolt"></i><span>Signals</span></a>
   <a href="index.html#intelligence"><i class="fa-solid fa-microchip"></i><span>Intelligence</span></a>
   <a href="index.html#matary-insight"><i class="fa-solid fa-circle-info"></i><span>MATARY INSIGHT</span></a>
-  <a href="ebook.html"><i class="fa-solid fa-book-open"></i><span>E-Book</span></a><a class="mobile-rebate" href="index.html#a1IndicatorAccess"><i class="fa-solid fa-toolbox"></i><span>Tools A1</span></a>
+  <a href="ebook.html"><i class="fa-solid fa-book-open"></i><span>E-Book</span></a>
   
  </div>
 
@@ -2041,18 +2046,19 @@ window.A1ZonesLatest=null;
     <div class="today-line" id="todayLine">TODAY • memuat tanggal</div>
     <div class="a1-cal-summary" id="a1CalSummary"></div>
     <div class="calendar-grid" id="tradeCalendar"></div>
+    <div id="a1CalDayDetail"></div>
    </section>
 
    <section class="card a1-eq-card reveal" id="a1EquityCard">
     <div class="section-head" style="margin-top:0">
       <h3>Statistik Curve</h3>
-      <span class="section-tag" id="a1EqTag">EQUITY • USD</span>
+      <span class="section-tag" id="a1EqTag">KUMULATIF • R</span>
     </div>
     <div class="a1-eq-stats">
-      <div class="a1-eq-stat"><span>NET P/L</span><b id="a1EqNet">—</b></div>
+      <div class="a1-eq-stat"><span>NET R</span><b id="a1EqNet">—</b></div>
       <div class="a1-eq-stat"><span>WIN RATE</span><b id="a1EqWr">—</b></div>
       <div class="a1-eq-stat"><span>MAX DD</span><b id="a1EqDd">—</b></div>
-      <div class="a1-eq-stat"><span>MAX STEP</span><b id="a1EqStep">—</b></div>
+      <div class="a1-eq-stat"><span>SINYAL</span><b id="a1EqStep">—</b></div>
     </div>
     <div class="a1-eq-chart" id="a1EqChart">
       <div class="a1-eq-empty">Memuat curve…</div>
@@ -2062,34 +2068,13 @@ window.A1ZonesLatest=null;
 
    <section class="card a1-pp-card reveal" id="a1PlanPaperCard">
     <div class="section-head" style="margin-top:0">
-      <h3 id="a1PlanPaperTitle">Statistik Plan Terfilter (Paper) — XAUUSD</h3>
-      <span class="section-tag">PAPER • R</span>
+      <h3 id="a1PlanPaperTitle">Statistik Plan Terfilter — XAUUSD</h3>
+      <span class="section-tag">R</span>
     </div>
-    <p class="a1-pp-sub" id="a1PlanPaperSub">Kandidat edge M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel ini terpisah: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.</p>
-    <div id="a1PlanPaperBody"><div class="a1-pp-empty">Memuat statistik paper…</div></div>
+    <p class="a1-pp-sub" id="a1PlanPaperSub">Kandidat edge M15/M30/H1/H4. Satuan R.</p>
+    <div id="a1PlanPaperBody"><div class="a1-pp-empty">Memuat statistik…</div></div>
    </section>
 
-   <section class="card a1-ia-card reveal" id="a1IndicatorAccess">
-    <div class="a1-ia-head">
-      <h3>Akses Indikator ZONA A1</h3>
-      <span class="section-tag">V1 &amp; V2</span>
-    </div>
-    <p class="a1-ia-lead">Pakai indikator ZONA A1 V1 &amp; V2 dengan memasukkan kode akses kamu. Kode dicek otomatis, dan kalau valid link indikator langsung muncul.</p>
-    <div class="a1-ia-form">
-      <input id="a1IaInput" type="text" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="Masukkan kode" aria-label="Kode akses">
-      <button type="button" id="a1IaBtn">Verifikasi</button>
-    </div>
-    <p class="a1-ia-hint">Kode = ID akun yang aktif trading dalam 7 hari terakhir.</p>
-    <div class="a1-ia-msg" id="a1IaMsg" role="status" aria-live="polite"></div>
-    <div class="a1-ia-links" id="a1IaLinks"></div>
-    <div class="a1-ia-why">
-      <button type="button" class="a1-ia-toggle" id="a1IaWhyBtn" aria-expanded="false" aria-controls="a1IaWhy">Cara dapat kode</button>
-      <div class="a1-ia-why-body" id="a1IaWhy" hidden>
-        <p>Belum punya kode? Chat kami di Telegram, nanti dibantu sampai akunmu bisa dipakai untuk akses indikator.</p>
-        <a class="a1-ia-reg" id="a1IaTg" href="#" target="_blank" rel="noopener">Chat Telegram ↗</a>
-      </div>
-    </div>
-   </section>
 
    
 
@@ -2308,7 +2293,6 @@ window.A1ZonesLatest=null;
    </div>
    <div class="a1-info-links">
     <a href="ebook.html"><i class="fa-solid fa-book-open"></i> E-Book</a>
-    <a href="index.html#a1IndicatorAccess"><i class="fa-solid fa-toolbox"></i> Tools A1</a>
    </div>
    <p class="a1-info-note">Informasi ini bersifat edukasi dan bukan ajakan transaksi. ZONA A1 tidak menerima pendaftaran IB/sub-IB maupun titip dana. Akses indikator diverifikasi lewat akun Exness yang terdaftar via tautan partner ZONA A1, sehingga ZONA A1 dapat menerima komisi dari broker. Trading memiliki risiko tinggi dan setiap keputusan menjadi tanggung jawab pengguna.</p>
   </section>
@@ -2834,76 +2818,73 @@ function moveCalendarMonth(delta){
  setCalendarView(d.getFullYear(),d.getMonth());
 }
 
+/* v38 launch (keputusan user 21 Des 2026): kalender Trade
+   Performance HANYA sinyal terfilter selesai (M15/M30/H1/H4,
+   samakan panel statistik), dikelompokkan per hari WIB tanggal
+   selesainya. Kalender P/L EA tidak lagi ditampilkan di sini.
+   Simbol mengikuti selector aktif, terpisah XAUUSD/BTCUSD.
+   Cache 5 menit per simbol+bulan (hemat request). */
+let a1CalSignals=[];
+async function loadFilteredHistory(year,month){
+ const symbol=(typeof a1PlanPaperSymbol!=="undefined")?a1PlanPaperSymbol:"XAUUSD";
+ const monthKey=year+"-"+String(month).padStart(2,"0");
+ loadFilteredHistory._cache=loadFilteredHistory._cache||{};
+ const key=symbol+"|"+monthKey;
+ const cached=loadFilteredHistory._cache[key];
+ if(cached&&Date.now()-cached.at<300000)return cached.signals;
+ let signals=[];
+ try{
+  const r=await fetch(`${API_BASE}/api/plan-paper/public-history?symbol=${encodeURIComponent(symbol)}&month=${monthKey}`);
+  const data=await r.json();
+  signals=Array.isArray(data.signals)?data.signals:[];
+ }catch(e){console.warn("Filtered history load error",e)}
+ loadFilteredHistory._cache[key]={at:Date.now(),signals};
+ return signals;
+}
+const fmtCalR=v=>(v>0.004?"+":v<-0.004?"-":"")+Math.abs(v).toFixed(2)+"R";
+
 async function loadTradeCalendar(){
  const box=document.getElementById("tradeCalendar");
  if(!box)return;
-
  const year=calendarViewDate.getFullYear();
  const month=calendarViewDate.getMonth();
-
  const monthLabel=document.getElementById("calendarMonth");
  if(monthLabel){
   monthLabel.textContent=new Date(year,month,1).toLocaleString("id-ID",{month:"long",year:"numeric"}).toUpperCase();
  }
-
- let stats=[],baseLot=0;
- try{
-  const r=await fetch(`${API_BASE}/api/trade-calendar?year=${year}&month=${month+1}`);
-  const data=await r.json();
-  stats=Array.isArray(data.calendar)?data.calendar:[];
-  baseLot=Number(data.base_lot)||0;
- }catch(e){
-  console.warn("Trade calendar load error",e);
- }
-
+ const signals=await loadFilteredHistory(year,month+1);
+ a1CalSignals=signals;
+ const byDay={};
+ signals.forEach(x=>{const d=x.day;if(!d)return;(byDay[d]=byDay[d]||[]).push(x)});
  box.innerHTML="";
-
- /* Calendar starts Monday, matching the Indonesian weekly layout. */
  const firstDay=(new Date(year,month,1).getDay()+6)%7;
  const days=new Date(year,month+1,0).getDate();
-
  for(let i=0;i<firstDay;i++){
   box.innerHTML+=`<div class="day" style="visibility:hidden"></div>`;
  }
-
  for(let d=1;d<=days;d++){
   const date=`${year}-${String(month+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
-  const it=stats.find(x=>x.day===date);
-  const hasPnl=!!(it&&Number(it.with_profit)>0);
-  const pnl=hasPnl?Number(it.pnl):0;
-  const cls=it?(hasPnl?(pnl>0.004?"green":pnl<-0.004?"red":"neutral"):(it.win>it.loss?"green":it.loss>it.win?"red":"neutral")):"";
+  const list=byDay[date]||[];
+  const total=list.reduce((a,x)=>a+(Number(x.net_r)||0),0);
+  const cls=list.length?(total>0.004?"green":total<-0.004?"red":"neutral"):"";
   const selectedCls=selectedHistoryDate===date?" selected-history":"";
   const todayCls=date===todayDateKey()?" today":"";
-  let inner="";
-  if(it&&hasPnl){
-   const sign=pnl>0.004?"+":pnl<-0.004?"-":"";
-   const ratio=(baseLot>0&&it.max_lot>0)?it.max_lot/baseLot:1;
-   const step=ratio>=1.5?Math.round(Math.log2(ratio)):0;
-   inner=`<div class="dayresult"><span class="pnl ${pnl>0.004?"green":pnl<-0.004?"red":""}">${sign}$${Math.abs(pnl).toFixed(2)}</span>${step>0?`<span class="dstep">STEP ${step}</span>`:""}</div>`;
-  }else if(it){
-   inner=`<div class="dayresult"><span class="green">WIN ${it.win}</span><br><span class="red">LOSS ${it.loss}</span></div>`;
-  }
-
+  const inner=list.length
+   ?`<div class="dayresult"><span class="pnl ${total>0.004?"green":total<-0.004?"red":""}">${fmtCalR(total)}</span><br><span>${list.length} sinyal</span></div>`
+   :"";
   box.innerHTML+=`<div class="day ${cls}${selectedCls}${todayCls}" data-date="${date}" onclick="loadDayHistory('${date}')">
     <div class="daynum">${d}</div>
     ${inner}
   </div>`;
  }
-
- /* Kalender Trade Performance: hanya P/L asli. Sinyal AI tidak lagi
-    ditampilkan/digabung di sini (keputusan user 16 Des 2026). */
- const realByDay={};let realTotal=0;
- stats.forEach(it=>{if(it&&Number(it.with_profit)>0){realByDay[it.day]=Number(it.pnl)||0;realTotal+=Number(it.pnl)||0}});
+ const monthTotal=signals.reduce((a,x)=>a+(Number(x.net_r)||0),0);
  const calSummary=document.getElementById("a1CalSummary");
- const moneyCal=v=>(v>0.004?"+":v<-0.004?"-":"")+"$"+Math.abs(v).toFixed(2);
- if(calSummary)calSummary.innerHTML=`P/L Asli <b>${moneyCal(realTotal)}</b>`;
-
+ if(calSummary)calSummary.innerHTML=`Sinyal Terfilter <b>${fmtCalR(monthTotal)}</b> • ${signals.length} sinyal selesai`;
  const prev=document.getElementById("calendarPrev");
  const next=document.getElementById("calendarNext");
  const now=new Date();
  const currentMonth=new Date(now.getFullYear(),now.getMonth(),1);
  const viewMonth=new Date(year,month,1);
-
  if(prev)prev.disabled=false;
  if(next)next.disabled=viewMonth>=currentMonth;
  loadEquityCurve(year,month+1);
@@ -2915,13 +2896,13 @@ async function loadTradeCalendar(){
    hanya mengosongkan panel ini, Trade Performance tetap jalan. */
 /* Statistik paper per simbol aktif Analis AI (v27): XAUUSD/BTCUSD
    terpisah, tidak dicampur. Cache 5 menit per simbol. BTC berlabel
-   aturan dari emas, belum teruji di BTC, uji paper + asumsi biaya
+   aturan dari emas, belum terbukti di BTC + asumsi biaya
    spread $15 (R sesudah biaya itu). */
 let a1PlanPaperSymbol="XAUUSD";
 document.addEventListener("a1:analyst-symbol",function(ev){
  const sym=ev.detail&&ev.detail.symbol;
  if(sym&&(sym==="XAUUSD"||sym==="BTCUSD")&&sym!==a1PlanPaperSymbol){
-  a1PlanPaperSymbol=sym;loadPlanPaperStats();
+  a1PlanPaperSymbol=sym;loadPlanPaperStats();loadTradeCalendar();
  }
 });
 async function loadPlanPaperStats(){
@@ -2929,10 +2910,10 @@ async function loadPlanPaperStats(){
  const symbol=a1PlanPaperSymbol;
  const title=document.getElementById("a1PlanPaperTitle");
  const sub=document.getElementById("a1PlanPaperSub");
- if(title)title.textContent="Statistik Plan Terfilter (Paper) — "+symbol;
+ if(title)title.textContent="Statistik Plan Terfilter — "+symbol;
  if(sub)sub.textContent=symbol==="BTCUSD"
-  ?"BTCUSD: aturan dari emas, belum teruji di BTC, uji paper — hasil paper sesudah asumsi biaya spread BTC, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve."
-  :"Kandidat edge M15/M30/H1/H4 — hasil paper, bukan P/L asli. Panel terpisah per simbol: tidak masuk kalender Trade Performance dan tidak masuk Statistik Curve.";
+  ?"BTCUSD: aturan dari emas, belum terbukti di BTC. Satuan R, sesudah asumsi biaya spread BTC."
+  :"Kandidat edge M15/M30/H1/H4. Satuan R.";
  /* v21 hemat: statistik paper cukup 1x/5 menit per simbol. */
  loadPlanPaperStats._cache=loadPlanPaperStats._cache||{};
  const cached=loadPlanPaperStats._cache[symbol];
@@ -3009,7 +2990,7 @@ async function loadPlanPaperStats(){
   </div>`;
  };
  if(!panelTotal.n){
-  body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup '+symbol+' — pencatatan paper '+(symbol==="BTCUSD"?"BTC baru dimulai (aturan dari emas, belum teruji di BTC, uji paper).":"baru dimulai.")+'</div>'
+  body.innerHTML='<div class="a1-pp-empty">Belum ada plan tertutup '+symbol+' — pencatatan '+(symbol==="BTCUSD"?"BTC baru dimulai (aturan dari emas, belum terbukti di BTC).":"baru dimulai.")+'</div>'
    +`<div class="a1-pp-status">M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}</div>`;
   return;
  }
@@ -3020,45 +3001,37 @@ async function loadPlanPaperStats(){
   +row("H4",d.per_tf.H4||{})
   +row("TOTAL",panelTotal,true)
   +'</div>'
-  +`<div class="a1-pp-status">Status aktif ${symbol} — M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Hasil paper satuan R, bukan P/L asli.</div>`;
+  +`<div class="a1-pp-status">Status aktif ${symbol} — M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Satuan R.</div>`;
 }
 async function loadEquityCurve(year,month){
+ /* v38: curve dari kumulatif R sinyal terfilter bulan itu saja. */
  const chart=document.getElementById("a1EqChart"); if(!chart)return;
  const $=id=>document.getElementById(id);
- let trades=[],baseLot=0;
- try{
-  const r=await fetch(`${API_BASE}/api/trade-equity?year=${year}&month=${month}`);
-  const d=await r.json();
-  trades=Array.isArray(d.trades)?d.trades:[];
-  baseLot=Number(d.base_lot)||0;
- }catch(e){console.warn("Equity curve load error",e)}
- const money=v=>(v>0.004?"+":v<-0.004?"-":"")+"$"+Math.abs(v).toFixed(2);
+ const signals=await loadFilteredHistory(year,month);
+ const fmtR=v=>(v>0.004?"+":v<-0.004?"-":"")+Math.abs(v).toFixed(2)+"R";
  const setStat=(id,txt,color)=>{const el=$(id);if(!el)return;el.textContent=txt;el.style.color=color||""};
  const note=$("a1EqNote");
- if(!trades.length){
-  chart.innerHTML='<div class="a1-eq-empty">Belum ada data profit bulan ini. Curve terisi otomatis dari trade yang close setelah update.</div>';
+ if(!signals.length){
+  chart.innerHTML='<div class="a1-eq-empty">Belum ada sinyal terfilter selesai bulan ini. Curve terisi otomatis dari sinyal yang selesai.</div>';
   ["a1EqNet","a1EqWr","a1EqDd","a1EqStep"].forEach(id=>setStat(id,"—"));
   if(note)note.textContent="";
   return;
  }
- let cum=0,peak=0,maxDd=0,wins=0,maxStep=0;
+ let cum=0,peak=0,maxDd=0,wins=0;
  const pts=[{v:0,t:null}];
- trades.forEach(t=>{
-  cum+=Number(t.profit)||0;
+ signals.forEach(x=>{
+  cum+=Number(x.net_r)||0;
   if(cum>peak)peak=cum;
   if(peak-cum>maxDd)maxDd=peak-cum;
-  if(t.result==="WIN")wins++;
-  const ratio=(baseLot>0&&t.lot>0)?t.lot/baseLot:1;
-  if(ratio>=1.5)maxStep=Math.max(maxStep,Math.round(Math.log2(ratio)));
-  pts.push({v:cum,t:t.closed_at});
+  if(x.outcome==="TARGET")wins++;
+  pts.push({v:cum,t:x.exit_t});
  });
- const wr=wins/trades.length*100;
- setStat("a1EqNet",money(cum),cum>0.004?"var(--green)":cum<-0.004?"var(--red)":"");
- setStat("a1EqWr",wr.toFixed(0)+"% ("+wins+"/"+trades.length+")");
- setStat("a1EqDd",maxDd>0.004?"-$"+maxDd.toFixed(2):"$0.00",maxDd>0.004?"var(--red)":"");
- setStat("a1EqStep",maxStep>0?"STEP "+maxStep:"BASE",maxStep>0?"var(--gold)":"");
- if(note)note.textContent=trades.length+" trade • nilai bersih (profit+swap+komisi) • mulai $0 tiap awal bulan";
-
+ const wr=wins/signals.length*100;
+ setStat("a1EqNet",fmtR(cum),cum>0.004?"var(--green)":cum<-0.004?"var(--red)":"");
+ setStat("a1EqWr",wr.toFixed(0)+"% ("+wins+"/"+signals.length+")");
+ setStat("a1EqDd",maxDd>0.004?"-"+maxDd.toFixed(2)+"R":"0.00R",maxDd>0.004?"var(--red)":"");
+ setStat("a1EqStep",String(signals.length));
+ if(note)note.textContent=signals.length+" sinyal terfilter selesai • kumulatif R • mulai 0R tiap awal bulan";
  const W=640,H=190,pl=46,pr=12,pt=14,pb=18;
  const vals=pts.map(p=>p.v);
  let lo=Math.min(0,...vals),hi=Math.max(0,...vals);
@@ -3069,12 +3042,12 @@ async function loadEquityCurve(year,month){
  const col=cum>=0?"#4ade80":"#fb7185";
  const line=pts.map((p,i)=>(i?"L":"M")+x(i).toFixed(1)+" "+y(p.v).toFixed(1)).join(" ");
  const area=line+" L"+x(pts.length-1).toFixed(1)+" "+y(0).toFixed(1)+" L"+x(0).toFixed(1)+" "+y(0).toFixed(1)+" Z";
- const lbl=v=>(v<0?"-":"")+"$"+Math.abs(v).toFixed(Math.abs(v)>=100?0:1);
- chart.innerHTML=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Equity curve">
+ const lbl=v=>(v<0?"-":"")+Math.abs(v).toFixed(1)+"R";
+ chart.innerHTML=`<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Curve kumulatif R sinyal terfilter">
   <defs><linearGradient id="a1EqGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${col}" stop-opacity=".28"/><stop offset="1" stop-color="${col}" stop-opacity="0"/></linearGradient></defs>
   <line x1="${pl}" x2="${W-pr}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" stroke="rgba(148,163,184,.35)" stroke-dasharray="4 4"/>
   <text x="${pl-6}" y="${(y(hi-pad)+3).toFixed(1)}" fill="#718096" font-size="9" text-anchor="end">${lbl(hi-pad)}</text>
-  <text x="${pl-6}" y="${(y(0)+3).toFixed(1)}" fill="#718096" font-size="9" text-anchor="end">$0</text>
+  <text x="${pl-6}" y="${(y(0)+3).toFixed(1)}" fill="#718096" font-size="9" text-anchor="end">0R</text>
   <text x="${pl-6}" y="${(y(lo+pad)+3).toFixed(1)}" fill="#718096" font-size="9" text-anchor="end">${lbl(lo+pad)}</text>
   <path d="${area}" fill="url(#a1EqGrad)"/>
   <path d="${line}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
@@ -3086,8 +3059,8 @@ async function loadEquityCurve(year,month){
   const cx=(ev.touches?ev.touches[0].clientX:ev.clientX)-rc.left;
   const frac=Math.min(1,Math.max(0,(cx/rc.width*W-pl)/(W-pl-pr)));
   const i=Math.round(frac*(pts.length-1)),p=pts[i];
-  const when=p.t?new Date(p.t.replace(" ","T")+"Z").toLocaleString("id-ID",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"}):"START";
-  tip.textContent=when+" • "+money(p.v);
+  const when=p.t?new Date(p.t).toLocaleString("id-ID",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"}):"START";
+  tip.textContent=when+" • "+fmtR(p.v);
   tip.style.left=(x(i)/W*rc.width)+"px";tip.style.top=(y(p.v)/H*rc.height)+"px";tip.style.display="block";
  };
  chart.onmousemove=show;chart.ontouchmove=show;chart.ontouchstart=show;
@@ -3102,23 +3075,32 @@ async function loadEquityCurve(year,month){
 })();
 
 async function loadDayHistory(date){
+ /* v38: klik hari kalender = daftar sinyal terfilter selesai hari
+    itu (dari data bulan yang sudah dimuat, tanpa fetch tambahan). */
  selectedHistoryDate=date;
- setHistoryTitle(date);
  document.querySelectorAll("#tradeCalendar .day").forEach(el=>el.classList.remove("selected-history"));
  const selected=[...document.querySelectorAll("#tradeCalendar .day")].find(el=>el.getAttribute("onclick")===`loadDayHistory('${date}')`);
  if(selected)selected.classList.add("selected-history");
- feedHistory.innerHTML="";
- try{
-  const r=await fetch(`${API_BASE}/api/signals-by-date?date=${date}`),d=await r.json();
-  const list=(d.signals||[]).filter(e=>!!e.close_reason).reverse();
-  if(!list.length){
-   feedHistory.innerHTML=`<div class="empty">Tidak ada riwayat pada ${new Date(date+"T00:00:00").toLocaleDateString("id-ID",{day:"2-digit",month:"long",year:"numeric"})}.</div>`;
-   return;
-  }
-  list.forEach(s=>{const e={...s};render(e,true)});
- }catch(e){
-  feedHistory.innerHTML='<div class="empty">Gagal memuat riwayat tanggal tersebut.</div>';
+ const detail=document.getElementById("a1CalDayDetail");
+ if(!detail)return;
+ const list=(a1CalSignals||[]).filter(x=>x.day===date);
+ const label=new Date(date+"T00:00:00").toLocaleDateString("id-ID",{day:"2-digit",month:"long",year:"numeric"});
+ if(!list.length){
+  detail.innerHTML=`<div class="a1-cal-detail"><h4>Sinyal Terfilter • ${label}</h4><div class="a1-pp-empty">Tidak ada sinyal terfilter selesai pada hari ini.</div></div>`;
+  return;
  }
+ const fmtP=v=>v==null||!isFinite(Number(v))?"—":Number(v).toLocaleString("id-ID",{minimumFractionDigits:2,maximumFractionDigits:2});
+ const outcomeTxt=o=>o==="TARGET"?"Target tercapai":o==="INVALID"?"Invalidasi kena":o==="TIMEOUT"?"Timeout":o||"—";
+ const total=list.reduce((a,x)=>a+(Number(x.net_r)||0),0);
+ detail.innerHTML=`<div class="a1-cal-detail"><h4>Sinyal Terfilter • ${label} • ${fmtCalR(total)}</h4>`
+  +list.map(x=>{
+   const r=Number(x.net_r)||0;
+   const jam=new Date(x.exit_t).toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit"});
+   return `<div class="a1-cal-row"><span><b>${x.symbol} ${x.tf}</b> • arah bacaan ${x.direction==="BUY"?"naik":"turun"} • ${outcomeTxt(x.outcome)} ${jam} WIB</span>`
+    +`<span>Level acuan ${fmtP(x.entry)} • Invalidasi ${fmtP(x.stop)} • Target ${fmtP(x.target)}</span>`
+    +`<span class="${r>0.004?"r-pos":r<-0.004?"r-neg":""}">${fmtCalR(r)}</span></div>`;
+  }).join("")
+  +`</div>`;
 }
 function closeDisclaimer(){document.getElementById("disclaimerPopup").classList.add("hidden")}
 
@@ -4421,7 +4403,6 @@ window.A1_NEWS_WORKER='https://zona-a1-signal-api.landungprakoso14.workers.dev';
 "Kode terverifikasi. Pilih indikator di bawah:": "Code verified. Choose an indicator below:",
 "Agar jelas sejak awal: akses indikator ZONA A1 V1 dan V2 diverifikasi lewat nomor akun Exness yang terdaftar melalui tautan partner ZONA A1, sehingga ZONA A1 dapat menerima komisi dari broker. Dana kamu tetap di akun Exness atas namamu sendiri dan kami tidak pernah meminta password.": "To be clear from the start: access to the ZONA A1 V1 and V2 indicators is verified through an Exness account number registered via the ZONA A1 partner link, so ZONA A1 may receive commission from the broker. Your funds stay in your own Exness account and we never ask for your password.",
 "TRANSPARANSI & DISCLAIMER": "TRANSPARENCY & DISCLAIMER",
-"Akses Indikator ZONA A1": "ZONA A1 Indicator Access",
 "Masukkan nomor akun Exness yang aktif trading dalam 7 hari terakhir. Sistem mengecek otomatis, dan link akses indikator V1 & V2 muncul kalau akunmu valid.": "Enter an Exness account number that has traded in the last 7 days. The system checks automatically, and the V1 & V2 indicator access links appear if your account is valid.",
 "Verifikasi": "Verify",
 "Memeriksa…": "Checking…",

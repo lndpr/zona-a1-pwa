@@ -120,7 +120,7 @@ function ensureTable(db) {
   return ready;
 }
 
-export async function handleZones(request, env) {
+export async function handleZones(request, env, nowMs) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
 
   const db = env[DB_BINDING];
@@ -142,10 +142,10 @@ export async function handleZones(request, env) {
 
     const symbol = normalizeSymbol(body.symbol);
     if (!validSymbol(symbol)) return json({ ok: false, error: SYMBOL_ERROR }, 400);
-    const now = Date.now();
+    const now = nowMs || Date.now(); // nowMs hanya untuk tes dedupe
 
     const previous = await db
-      .prepare('SELECT payload FROM zone_snapshots WHERE symbol = ?1')
+      .prepare('SELECT payload, updated_at FROM zone_snapshots WHERE symbol = ?1')
       .bind(symbol)
       .first();
 
@@ -174,6 +174,10 @@ export async function handleZones(request, env) {
       existing = existing.filter(z =>
         !(z.tf === tf && (!z.chart_id || String(z.chart_id) === chartId))
       );
+      // v30 hemat writes: tidak ada yang terhapus = tidak usah menulis.
+      if (existing.length === before) {
+        return json({ ok: true, action: 'unregister', symbol, tf, removed: 0, count: existing.length, updated_at: previous ? previous.updated_at : now, skipped: true });
+      }
 
       await db
         .prepare(
@@ -192,6 +196,34 @@ export async function handleZones(request, env) {
 
     const incoming = body.zones.map(cleanZone).filter(Boolean);
     const byTf = new Map(existing.filter(z => z && z.tf).map(z => [z.tf, z]));
+    // v30 hemat rows written: heartbeat EA tiap 60 dtk/chart dulu
+    // selalu menulis snapshot walau zona sama persis. Bandingkan isi
+    // zona tanpa updated_at; tidak berubah = lewati tulis. Berubah =
+    // tulis seketika, jadi zona baru/bergeser tidak pernah telat tampil.
+    // v35 BUGFIX: skip HANYA bila updated_at zona incoming ITU SENDIRI
+    // juga <90 dtk. Dulu yang dicek umur baris snapshot: chart TF lain
+    // yang berubah terus membuat baris selalu segar, heartbeat zona
+    // diam selalu di-skip, updated_at per-zonanya tidak pernah refresh,
+    // lewat 180 dtk zona dianggap basi (hilang dari GET/parseZones),
+    // last_seen trigger state berhenti dan status TRIGGERED balik
+    // FRESH. Sekarang zona diam yang timestamp-nya >=90 dtk ditulis
+    // untuk refresh (maks ~1 tulis/90 dtk/chart, hemat tetap jalan).
+    const strip = (z) => {
+      if (!z) return null;
+      const { updated_at, ...rest } = z;
+      return JSON.stringify(rest);
+    };
+    const unchanged = incoming.length > 0 && incoming.every(
+      (zone) => strip(byTf.get(zone.tf)) === strip(zone)
+    );
+    const ownFresh = incoming.every((zone) => {
+      const old = byTf.get(zone.tf);
+      return old && Number.isFinite(Number(old.updated_at)) &&
+        now - Number(old.updated_at) < 90 * 1000;
+    });
+    if (unchanged && ownFresh) {
+      return json({ ok: true, symbol, count: byTf.size, updated_at: previous.updated_at, skipped: true });
+    }
     for (const zone of incoming) {
       byTf.set(zone.tf, { ...zone, updated_at: now });
     }
@@ -219,7 +251,8 @@ export async function handleZones(request, env) {
       .first();
     if (!row) return json({ ok: true, symbol, zones: [], updated_at: null, age_sec: null, stale: true });
 
-    const ageSec = Math.max(0, Math.round((Date.now() - row.updated_at) / 1000));
+    const now = nowMs || Date.now();
+    const ageSec = Math.max(0, Math.round((now - row.updated_at) / 1000));
     let zones = [];
     try {
       zones = JSON.parse(row.payload);
@@ -227,14 +260,19 @@ export async function handleZones(request, env) {
       // Expire each timeframe independently; an active M1 must not keep old M15/H1 visible.
       zones = zones.filter(z =>
         z && Number.isFinite(Number(z.updated_at)) &&
-        (Date.now() - Number(z.updated_at)) <= STALE_AFTER_SEC * 1000
+        (now - Number(z.updated_at)) <= STALE_AFTER_SEC * 1000
       );
     } catch {
       zones = [];
     }
     // Status TRIGGERED berasal dari state persisten D1, bukan dari browser.
+    // v35: TANPA filter last_seen — selama zona key sama masih segar di
+    // snapshot (sudah disaring updated_at <=180 dtk di atas), TRIGGERED
+    // tidak boleh hilang hanya karena gap last_seen watcher (dulu lewat
+    // 180 dtk status balik FRESH padahal zona sama masih aktif). State
+    // siklus lama dibersihkan TickWatcher saat key tidak lagi aktif.
     try {
-      const { results: states } = await db.prepare('SELECT zone_key, trigger_price, triggered_at FROM zone_trigger_state WHERE symbol = ?1 AND triggered = 1 AND last_seen >= ?2').bind(symbol, Date.now() - STALE_AFTER_SEC * 1000).all();
+      const { results: states } = await db.prepare('SELECT zone_key, trigger_price, triggered_at FROM zone_trigger_state WHERE symbol = ?1 AND triggered = 1').bind(symbol).all();
       const triggered = new Map(states.map(x => [x.zone_key, x]));
       zones = zones.map(z => {
         const out = { ...z };

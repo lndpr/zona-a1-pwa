@@ -17,8 +17,10 @@
 //        Data kosong tetap HTTP 200 dengan count 0 + candles [] agar
 //        frontend AI Analyst fallback ke data demo berlabel (bukan error).
 //        tf=H4/D1 di-resample server-side dari candle H1 tersimpan
-//        (H4 bucket 4 jam UTC, D1 tengah malam UTC), HANYA bar yang
-//        sudah close. EA tidak mengirim H4/D1 (POST tetap M1..H1).
+//        (H4 bucket 4 jam UTC, D1 tengah malam UTC): bar close +
+//        bar berjalan bucket saat ini berlabel running:true (v35,
+//        harga chart update; analisa/plan/paper hanya bar close).
+//        EA tidak mengirim H4/D1 (POST tetap M1..H1).
 //        Riwayat ideal: 240 bar H4 = 960 candle H1, 240 bar D1 =
 //        5.760 candle H1; bila H1 tersimpan kurang, count apa adanya
 //        + flag limited (frontend menyebut data terbatas).
@@ -35,6 +37,18 @@
 //   env.CANDLES_API_KEY || env.ZONES_API_KEY || env.API_SECRET || env.API_KEY
 // Kalau tidak ada satu pun yang terkonfigurasi, POST ditolak 500 (tidak pernah
 // terbuka tanpa key). Samakan nilai key dengan input InpApiKey di EA feeder.
+//
+// Hemat rows WRITTEN (v30, 20 Des 2026): limit gratis D1 100rb
+// rows written/hari kena sesudah BTCUSD ditambah (19 Des 109,92rb;
+// rows read aman 1,02jt/5jt). Akar: EA rutin POST 3 bar x 5 TF tiap
+// 30 dtk/simbol dan SEMUA di-upsert walau bar close tidak berubah
+// (15 tulis/30 dtk/simbol = 43.200/hari/simbol, dua simbol 86.400,
+// termasuk akhir pekan market tutup). Sekarang POST membandingkan
+// dengan baris tersimpan: bar tidak berubah dilewati, bar close yang
+// berubah selalu ditulis (final tidak hilang), bar berjalan berubah
+// ditulis maks 1x/50 dtk (M1) atau 1x/110 dtk (TF lain)
+// per TF (analisa hanya candle close, jadi keputusan tidak berubah;
+// candle berjalan di chart bisa telat ~1-2 menit). EA lama tidak perlu diubah.
 //
 // Binding D1: env.DB (sama seperti zones-endpoint.js).
 // Tabel dibuat otomatis saat pertama kali dipanggil; migrasi eksplisit juga
@@ -57,6 +71,15 @@ export const TF_MS = {
 const POST_TFS = ['M1', 'M5', 'M15', 'M30', 'H1'];
 
 const MAX_BATCH = 500;
+// v30: bar berjalan (belum close) yang berubah ditulis maks sekali
+// per interval ini per TF. M1 50 dtk (kiriman EA 30 dtk menulis lagi
+// di +60, sejalan refresh web 60 dtk); TF lebih besar 110 dtk (tulis
+// di +120) — candle berjalan TF besar di chart bisa telat ~2 menit,
+// analisa/plan/paper hanya candle close jadi tidak terpengaruh.
+export const RUNNING_CANDLE_WRITE_MS = {
+  M1: 50 * 1000, M5: 110 * 1000, M15: 110 * 1000,
+  M30: 110 * 1000, H1: 110 * 1000,
+};
 const MAX_BODY_BYTES = 256 * 1024;
 const DAY_MS = 24 * 60 * 60 * 1000;
 // Retensi: TF kecil 14 hari (M1 maks ~20 ribu baris/simbol). H1 jauh
@@ -191,10 +214,14 @@ function cleanCandle(raw, tfMs, now, maxAgeMs) {
   return { t, o, h, l, c };
 }
 
-/* Resample baris H1 -> bucket TF besar (epoch UTC). Hanya bucket yang
-   sudah close (bucket + durasi <= now) yang dikembalikan; bucket
-   berjalan tidak ikut agar analisa tidak memakai bar belum tutup. */
+/* Resample baris H1 -> bucket TF besar (epoch UTC), bar close saja. */
 export function resampleClosed(rows, bucketMs, now) {
+  return resampleBuckets(rows, bucketMs)
+    .filter((c) => c.t + bucketMs <= now)
+    .map(({ running, ...c }) => c);
+}
+
+function resampleBuckets(rows, bucketMs) {
   const out = [];
   let cur = null;
   for (const r of rows || []) {
@@ -208,10 +235,25 @@ export function resampleClosed(rows, bucketMs, now) {
       cur.c = r.c;
     }
   }
-  return out.filter((c) => c.t + bucketMs <= now);
+  return out;
 }
 
-export async function handleCandles(request, env) {
+/* v35: resample H4/D1 untuk GET chart = bar close + SATU bar berjalan
+   bucket saat ini (dari H1 di bucket itu, termasuk H1 berjalan),
+   berlabel running:true. Dulu GET hanya bar close sehingga harga
+   H4/D1 di chart membeku sampai bucket berikutnya close (bar terakhir
+   H4 03:00 padahal harga live sudah jauh). Bar berjalan hanya untuk
+   gambar redup + harga terakhir: analisa/plan/paper menyaringnya
+   sendiri (frontend closedCandles t+dur<=now; paper resample sendiri
+   dari H1 + closedCandles mesin). Bucket masa depan tidak ikut;
+   bucket lama yang sudah lewat tetap bar close biasa. */
+export function resampleWithRunning(rows, bucketMs, now) {
+  return resampleBuckets(rows, bucketMs)
+    .filter((c) => c.t <= now)
+    .map((c) => (c.t + bucketMs > now ? { ...c, running: true } : c));
+}
+
+export async function handleCandles(request, env, nowMs) {
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
   if (request.method !== 'GET' && request.method !== 'POST') {
     return json({ ok: false, error: 'method not allowed' }, 405);
@@ -220,7 +262,7 @@ export async function handleCandles(request, env) {
   const db = env[DB_BINDING];
   if (!db) return json({ ok: false, error: 'D1 binding not found' }, 500);
   await ensureTable(db);
-  const now = Date.now();
+  const now = nowMs || Date.now(); // nowMs hanya untuk tes throttle/prune
 
   // ---- GET: publik, dibaca web AI Analyst ----
   if (request.method === 'GET') {
@@ -241,7 +283,8 @@ export async function handleCandles(request, env) {
     if (!Number.isFinite(since) || since <= 0) since = null;
     if (since !== null && since < 1e12) since = since * 1000;
 
-    // H4/D1: resample dari H1 tersimpan, hanya bar yang sudah close.
+    // H4/D1: resample dari H1 tersimpan, bar close + bar berjalan
+    // bucket saat ini berlabel running (v35; analisa menyaringnya).
     const resampled = tf === 'H4' || tf === 'D1';
     const sourceTf = resampled ? 'H1' : tf;
     const sourceLimit = resampled ? limit * (TF_MS[tf] / TF_MS.H1) : limit;
@@ -271,14 +314,20 @@ export async function handleCandles(request, env) {
     }
     const rows = results || []; // urut naik untuk chart
     const candles = resampled
-      ? resampleClosed(rows, TF_MS[tf], now).slice(-limit)
+      ? resampleWithRunning(rows, TF_MS[tf], now).slice(-limit)
       : rows.map((r) => ({ t: r.t, o: r.o, h: r.h, l: r.l, c: r.c }));
     const latestT = candles.length ? candles[candles.length - 1].t : null;
     const updatedAt = rows.length ? Math.max(...rows.map((r) => r.updated_at || 0)) : null;
     // Basi = candle terakhir lebih tua dari 2x durasi timeframe.
     // (Akhir pekan / market tutup juga terbaca basi — itu jujur, frontend
     // menampilkannya sebagai label peringatan, bukan harga segar.)
-    const stale = !candles.length || now - latestT > 2 * TF_MS[tf];
+    // v35: H4/D1 bar berjalan membuat latestT selalu bucket saat ini;
+    // kebasian dinilai juga dari update H1 terakhir (>2 jam tanpa H1
+    // baru = EA/market mati, harga bar berjalan bukan harga sekarang).
+    const stale = !candles.length || now - latestT > 2 * TF_MS[tf] ||
+      (resampled && updatedAt !== null && now - updatedAt > 2 * TF_MS.H1);
+    const closedCount = resampled
+      ? candles.filter((c) => !c.running).length : candles.length;
     return json(
       {
         ok: true,
@@ -287,7 +336,7 @@ export async function handleCandles(request, env) {
         count: candles.length,
         // H4/D1: asal resample + jujur bila riwayat belum ideal 240 bar.
         ...(resampled
-          ? { resampled_from: 'H1', limited: since === null && candles.length < limit }
+          ? { resampled_from: 'H1', limited: since === null && closedCount < limit }
           : {}),
         ...(since !== null ? { since } : {}),
         updated_at: updatedAt,
@@ -369,35 +418,68 @@ export async function handleCandles(request, env) {
     'ON CONFLICT (symbol, tf, t) DO UPDATE SET ' +
     'o = excluded.o, h = excluded.h, l = excluded.l, c = excluded.c, ' +
     'updated_at = excluded.updated_at';
+  // v30 hemat rows written: bandingkan dengan baris tersimpan dulu.
+  // Baca per TF hanya rentang t kiriman (rutin 3 bar; kiriman pertama
+  // 240/500 bar) — rows read murah, rows written yang dibatasi.
   const stmts = [];
   for (const batch of batches) {
+    const minT = batch.candles[0].t;
+    const maxT = batch.candles[batch.candles.length - 1].t;
+    const { results: existingRows } = await db
+      .prepare(
+        'SELECT t, o, h, l, c, updated_at FROM candles ' +
+          'WHERE symbol = ?1 AND tf = ?2 AND t >= ?3 AND t <= ?4'
+      )
+      .bind(symbol, batch.tf, minT, maxT)
+      .all();
+    const existing = new Map((existingRows || []).map((r) => [r.t, r]));
+    let written = 0;
     for (const cd of batch.candles) {
+      const old = existing.get(cd.t);
+      if (old && old.o === cd.o && old.h === cd.h && old.l === cd.l && old.c === cd.c) {
+        continue; // tidak berubah: jangan upsert (inti hemat writes)
+      }
+      const closed = cd.t + TF_MS[batch.tf] <= now;
+      if (old && !closed && now - (old.updated_at || 0) < RUNNING_CANDLE_WRITE_MS[batch.tf]) {
+        continue; // bar berjalan: maks 1 tulis/50 dtk per TF
+      }
+      // Bar baru, bar close berubah (final), atau bar berjalan yang
+      // sudah lewat throttle: tulis. Candle close tidak pernah hilang.
       stmts.push(db.prepare(upsert).bind(symbol, batch.tf, cd.t, cd.o, cd.h, cd.l, cd.c, now));
+      written++;
     }
-    // Prune baris melewati retensi TF ini (H1 600 hari, lain 14 hari).
-    stmts.push(
-      db
-        .prepare('DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3')
-        .bind(symbol, batch.tf, now - RETENTION_MS[batch.tf])
-    );
+    batch.written = written;
+    batch.skipped = batch.candles.length - written;
+    // Prune retensi cukup pada menit pertama tiap jam (retensi telat
+    // <=1 jam tidak berpengaruh); DELETE tiap POST 30 dtk sia-sia.
+    if (now % (60 * 60 * 1000) < 60 * 1000) {
+      stmts.push(
+        db
+          .prepare('DELETE FROM candles WHERE symbol = ?1 AND tf = ?2 AND t < ?3')
+          .bind(symbol, batch.tf, now - RETENTION_MS[batch.tf])
+      );
+    }
   }
   // D1 batch per 100 statement agar batch besar tetap aman.
   for (let i = 0; i < stmts.length; i += 100) {
     await db.batch(stmts.slice(i, i + 100));
   }
 
+  // stored = baris yang benar-benar ditulis (v30 dedupe); skipped =
+  // bar tidak berubah / bar berjalan kena throttle. EA hanya cek 200.
   const results = batches.map((batch) => ({
     tf: batch.tf,
-    stored: batch.candles.length,
+    stored: batch.written,
+    skipped: batch.skipped,
     latest_t: batch.candles[batch.candles.length - 1].t,
   }));
-  // Format lama satu TF: respons lama persis { ok, stored, symbol, tf, latest_t }.
   if (!Array.isArray(body.batches)) {
-    return json({ ok: true, stored: results[0].stored, symbol, tf: results[0].tf, latest_t: results[0].latest_t });
+    return json({ ok: true, stored: results[0].stored, skipped: results[0].skipped, symbol, tf: results[0].tf, latest_t: results[0].latest_t });
   }
   return json({
     ok: true,
     stored: results.reduce((n, r) => n + r.stored, 0),
+    skipped: results.reduce((n, r) => n + r.skipped, 0),
     symbol,
     results,
   });

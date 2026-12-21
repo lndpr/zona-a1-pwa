@@ -1,7 +1,7 @@
 import { handleZones } from "./zones-endpoint.js";
 import { handleCandles } from "./candles-endpoint.js";
 import { handleAiPerformance } from "./ai-performance-endpoint.js";
-import { handlePlanPaperStats, handlePlanPaperPublicStats, runPlanPaper } from "./plan-paper.js";
+import { handlePlanPaperStats, handlePlanPaperPublicStats, handlePlanPaperPublicHistory, handlePlanPaperActive, runPlanPaper } from "./plan-paper.js";
 import { ensureSignalsTable } from "./signals-schema.js";
 import { handlePush, runPushAlerts, pingWatcher } from "./push-alerts.js";
 import { handleSiteAnalytics } from "./site-analytics.js";
@@ -451,12 +451,26 @@ if (url.pathname === "/api/ai-performance" || url.pathname === "/api/ai-performa
   }
 }
 
-// PLAN PAPER — statistik plan terfilter M30/H1 (kandidat edge, sedang
-// diuji paper). Agregat publik untuk panel terpisah Trade Performance;
+// PLAN PAPER — statistik + histori sinyal terfilter (kandidat edge).
+// Agregat/histori publik untuk Trade Performance (v38 launch);
 // statistik internal lengkap tetap wajib key.
 if (url.pathname === "/api/plan-paper/public-stats") {
   try {
     return await handlePlanPaperPublicStats(request, env);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message || e) }, 500);
+  }
+}
+if (url.pathname === "/api/plan-paper/public-history") {
+  try {
+    return await handlePlanPaperPublicHistory(request, env);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message || e) }, 500);
+  }
+}
+if (url.pathname === "/api/plan-paper/active") {
+  try {
+    return await handlePlanPaperActive(request, env);
   } catch (e) {
     return json({ ok: false, error: String(e && e.message || e) }, 500);
   }

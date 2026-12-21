@@ -17,7 +17,8 @@ import {
 const enc = new TextEncoder();
 const EMPTY_BODY_HASH = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"; // SHA-256 body kosong, base64url
 const ZONE_REFRESH_MS = 30000;  // v22 hemat D1: zona dibaca ulang tiap 30 dtk (snapshot EA baru tetap langsung lewat /refresh; heartbeat EA 60 dtk, basi 180 dtk)
-const FLUSH_MS = 30000;         // refresh last_seen zona di D1
+const FLUSH_MS = 30000;         // cek flush state zona di D1
+const LAST_SEEN_WRITE_MS = 120000; // v30 hemat rows written: last_seen per key hanya ditulis ulang bila umurnya >120 dtk (basi 180 dtk); dulu semua key ditulis tiap flush 30 dtk (s.d. 8 tulis/30 dtk = 23rb/hari saat zona aktif)
 const STALE_MS = 90000;         // tidak ada pesan 90 dtk -> koneksi dianggap mati, sambung ulang
 const WATCHDOG_MS = 20000;      // alarm pengecek koneksi
 const MAX_BACKOFF_MS = 30000;
@@ -367,10 +368,20 @@ export class TickWatcher {
     this.zonesAt = now;
     this.zones = zones;
 
-    const { results } = await db.prepare("SELECT zone_key, triggered, trigger_price, triggered_at, last_seen FROM zone_trigger_state WHERE symbol=? AND last_seen>=?").bind(SYMBOL, now - STALE_AFTER_SEC * 1000).all();
+    // v35: baca SEMUA state simbol ini (key terbatas: TF x blok x bias),
+    // bukan hanya last_seen <180 dtk. Gap watcher >180 dtk dulu membuat
+    // state TRIGGERED tidak terbaca, lalu flush DELETE menghapusnya dan
+    // seenStmt memasukkannya lagi triggered=0 -> status balik FRESH
+    // padahal zona key sama masih aktif di snapshot. Sekarang TRIGGERED
+    // dipertahankan selama key-nya masih aktif; yang dibersihkan hanya
+    // key tidak aktif yang sudah >180 dtk tidak terlihat (siklus selesai).
+    const { results } = await db.prepare("SELECT zone_key, triggered, trigger_price, triggered_at, last_seen FROM zone_trigger_state WHERE symbol=?").bind(SYMBOL).all();
     const rowMap = new Map(results.map((r) => [r.zone_key, r]));
     const rowKeys = new Set(rowMap.keys());
-    this.triggered = new Set(results.filter((r) => r.triggered).map((r) => r.zone_key));
+    const activeKeys = new Set(zones.map((z) => z.key));
+    this.triggered = new Set(results
+      .filter((r) => r.triggered && activeKeys.has(r.zone_key))
+      .map((r) => r.zone_key));
 
     const flush = now - this.lastFlush >= FLUSH_MS;
     const stmts = [];
@@ -421,7 +432,7 @@ export class TickWatcher {
       if (!rowKeys.has(z.key)) {
         const legacyPrefix = z.key + "|";
         const legacy = results
-          .filter((r) => r.zone_key.startsWith(legacyPrefix) && r.triggered && now - Number(r.last_seen || 0) <= STALE_AFTER_SEC * 1000)
+          .filter((r) => r.zone_key.startsWith(legacyPrefix) && r.triggered)
           .sort((a, b) => Number(b.triggered_at || 0) - Number(a.triggered_at || 0))[0];
         if (legacy) {
           stmts.push(db.prepare(
@@ -433,7 +444,8 @@ export class TickWatcher {
       }
       const isNew = !rowKeys.has(z.key) && !this.fresh.has(z.key);
       if (isNew) this.fresh.add(z.key);
-      if (isNew || (flush && !this.triggered.has(z.key))) stmts.push(seenStmt(db, z, now));
+      const seenAgeMs = now - Number((rowMap.get(z.key) || {}).last_seen || 0);
+      if (isNew || (!this.triggered.has(z.key) && seenAgeMs > LAST_SEEN_WRITE_MS)) stmts.push(seenStmt(db, z, now));
       if (z.announcementKey && !announcedKeys.has(z.announcementKey)) {
         announcedKeys.add(z.announcementKey);
         newZones.push(z);
@@ -442,9 +454,10 @@ export class TickWatcher {
           "INSERT INTO zone_announcement_state (zone_key, symbol, announced_at, last_seen) VALUES (?, ?, ?, ?) " +
           "ON CONFLICT(zone_key) DO UPDATE SET symbol=excluded.symbol, announced_at=excluded.announced_at, last_seen=excluded.last_seen"
         ).bind(z.announcementKey, SYMBOL, now, now));
-      } else if (z.announcementKey && flush) {
-        // v22: last_seen pengumuman cukup diperbarui saat flush 30 dtk,
-        // bukan tiap reload (hemat rows written D1).
+      } else if (z.announcementKey &&
+                 now - Number((announcedMap.get(z.announcementKey) || {}).last_seen || 0) > LAST_SEEN_WRITE_MS) {
+        // v30: last_seen pengumuman hanya ditulis ulang bila umurnya
+        // >120 dtk (basi 180), bukan tiap flush 30 dtk.
         stmts.push(db.prepare(
           "UPDATE zone_announcement_state SET last_seen=? WHERE symbol=? AND zone_key=?"
         ).bind(now, SYMBOL, z.announcementKey));
@@ -452,10 +465,24 @@ export class TickWatcher {
     }
     if (flush) {
       this.lastFlush = now;
-      // zona yang sudah hilang > 3 menit = siklus lama selesai
-      stmts.push(db.prepare("DELETE FROM zone_trigger_state WHERE symbol=? AND last_seen < ?").bind(SYMBOL, now - STALE_AFTER_SEC * 1000));
+      // v35: hapus hanya key yang TIDAK lagi aktif dan sudah >3 menit
+      // tidak terlihat (siklus lama selesai). Key aktif tidak pernah
+      // dihapus berapa pun umur last_seen-nya — gap watcher tidak boleh
+      // mereset TRIGGERED zona yang masih ada di snapshot.
+      for (const r of results) {
+        if (!activeKeys.has(r.zone_key) &&
+            now - Number(r.last_seen || 0) > STALE_AFTER_SEC * 1000) {
+          stmts.push(db.prepare("DELETE FROM zone_trigger_state WHERE symbol=? AND zone_key=?").bind(SYMBOL, r.zone_key));
+        }
+      }
       // jaga last_seen zona yang sudah triggered supaya tidak terhapus selama zonanya masih aktif
-      for (const z of zones) if (this.triggered.has(z.key)) stmts.push(seenStmt(db, z, now));
+      // (v30: hanya bila umurnya >120 dtk, bukan tiap flush)
+      for (const z of zones) {
+        if (this.triggered.has(z.key) &&
+            now - Number((rowMap.get(z.key) || {}).last_seen || 0) > LAST_SEEN_WRITE_MS) {
+          stmts.push(seenStmt(db, z, now));
+        }
+      }
     }
     if (stmts.length) await db.batch(stmts);
     if (newZones.length) {
