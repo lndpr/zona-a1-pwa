@@ -1678,6 +1678,16 @@ img,iframe,video,canvas,svg{max-width:100%}
 .a1-pp-stat b{display:block;margin-top:3px;font-size:14px;font-weight:900;font-variant-numeric:tabular-nums}
 .a1-pp-status{margin-top:10px;font-size:11px;color:#8fa3b8}
 .a1-pp-empty{padding:26px 16px;text-align:center;color:#8fa3b8;font-size:12px;border:1px dashed var(--line);border-radius:12px}
+.a1-run-sub{font-size:11px;color:#8fa3b8;margin:-6px 0 12px}
+.a1-run-list{display:grid;gap:11px;margin-bottom:11px}
+.a1-run-card{cursor:pointer;text-align:left;width:100%}
+.a1-run-card:hover{border-color:rgba(245,196,81,.45)}
+.a1-run-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
+.a1-run-stat span{display:block;font-size:8px;letter-spacing:1.1px;font-weight:800;color:#718096}
+.a1-run-stat b{display:block;margin-top:3px;font-size:13px;font-weight:900;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.a1-run-meta{margin-top:9px;font-size:11px;color:#8fa3b8}
+.status.waiting{color:#e9b96f;background:rgba(233,185,111,.12)}
+@media(max-width:620px){.a1-run-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:620px){.a1-pp-card{padding:14px}.a1-pp-row{grid-template-columns:44px repeat(3,1fr)}.a1-pp-stat b{font-size:12px}}
 .a1-cal-summary{margin:10px 0 12px;font-size:11px;font-weight:800;color:#9db8c6;font-variant-numeric:tabular-nums}
 .a1-cal-summary b{color:#eaffff}
@@ -2026,8 +2036,10 @@ window.A1ZonesLatest=null;
    
 
 
-<div class="section-head reveal"><h3>Posisi Berjalan</h3><span class="section-tag">LIVE EXECUTION</span></div>
-   <div class="feed" id="signalFeedOpen"><div class="signal-empty card"><div><div class="radar"></div><b>SCANNING FOR LIVE SIGNALS</b><p>Engine sedang memantau zona dan kondisi market. Signal akan muncul otomatis saat setup terdeteksi.</p></div></div></div>
+<div class="section-head reveal"><h3>Sinyal Running</h3><span class="section-tag">LIVE EXECUTION</span></div>
+   <p class="a1-run-sub">Sinyal terfilter kandidat edge M15/M30/H1/H4 — aktif sesudah konfirmasi, menunggu konfirmasi belum sinyal. BTCUSD: aturan dari emas, belum terbukti di BTC. Bahan pantauan, bukan ajakan entry.</p>
+   <div class="a1-run-list" id="a1RunningFeed"><div class="a1-pp-empty">Memuat sinyal running…</div></div>
+   <div class="feed" id="signalFeedOpen"></div>
 
    <div class="section-head reveal"><h3>Riwayat Sinyal</h3><span class="section-tag">CLOSED TRADES</span></div>
    <div class="feed" id="signalFeedHistory"><div class="signal-empty card"><div><div class="radar"></div><b>HISTORY STANDBY</b><p>Riwayat trade akan tampil di sini setelah posisi selesai.</p></div></div></div>
@@ -2434,7 +2446,7 @@ function applySignals(list){
   }
   if(e.el&&e.el.parentElement!==target)target.appendChild(e.el);
  });
- empty(feedOpen,"Belum ada posisi berjalan.");empty(feedHistory,`Tidak ada riwayat untuk ${selectedHistoryDate||"hari ini"}.`); updateLiveHub(); updateTodayStats(); updateFlowState(); updatePulseState(); updateTimeline();
+ empty(feedHistory,`Tidak ada riwayat untuk ${selectedHistoryDate||"hari ini"}.`); updateLiveHub(); updateTodayStats(); updateFlowState(); updatePulseState(); updateTimeline();
 }
 
 
@@ -3003,6 +3015,75 @@ async function loadPlanPaperStats(){
   +'</div>'
   +`<div class="a1-pp-status">Status aktif ${symbol} — M15: ${statusTxt(d.per_tf.M15||{})} • M30: ${statusTxt(d.per_tf.M30||{})} • H1: ${statusTxt(d.per_tf.H1||{})} • H4: ${statusTxt(d.per_tf.H4||{})}. Satuan R.</div>`;
 }
+
+/* v39 card Sinyal Running (permintaan user 22 Des 2026): mengisi
+   area LIVE EXECUTION. Sumber kebenaran server
+   GET /api/plan-paper/running (semua simbol+TF satu request,
+   cache server 45 dtk). Frontend poll maks 1x/menit via A1Poll
+   (berhenti tab hidden). Klik card membuka chart simbol+TF. */
+function a1RunningAge(ms){
+ const m=Math.max(0,Math.floor((Date.now()-ms)/60000));
+ if(m<60)return m+" mnt";
+ const h=Math.floor(m/60);
+ return h<24?h+" jam "+(m%60)+" mnt":Math.floor(h/24)+" hari "+(h%24)+" jam";
+}
+async function loadRunningSignals(){
+ const box=document.getElementById("a1RunningFeed"); if(!box)return;
+ let d=null;
+ try{
+  const r=await fetch(`${API_BASE}/api/plan-paper/running`);
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  d=await r.json();
+  if(!d||d.ok!==true||!Array.isArray(d.signals))throw new Error("format tidak dikenal");
+ }catch(e){
+  console.warn("Running signals load error",e);
+  if(!box.dataset.loaded)box.innerHTML='<div class="a1-pp-empty">Sinyal running belum tersedia.</div>';
+  return;
+ }
+ box.dataset.loaded="1";
+ const list=d.signals;
+ if(!list.length){
+  box.innerHTML='<div class="a1-pp-empty">Belum ada posisi berjalan — tidak ada sinyal terfilter running saat ini.</div>';
+  return;
+ }
+ const fmtP=v=>v==null||!isFinite(Number(v))?"—":Number(v).toLocaleString("id-ID",{minimumFractionDigits:2,maximumFractionDigits:2});
+ const jamWib=ms=>ms?new Date(ms).toLocaleString("id-ID",{timeZone:"Asia/Jakarta",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"})+" WIB":"—";
+ box.innerHTML=list.map(x=>{
+  const buy=x.direction==="BUY",active=x.state==="active";
+  const dir=buy?"buy":"sell";
+  const status=active
+   ?'<span class="status running"><span class="dot online" style="display:inline-block;width:6px;height:6px;margin-right:4px"></span>AKTIF</span>'
+   :'<span class="status waiting">MENUNGGU KONFIRMASI</span>';
+  const acuan=active?x.entry:x.level_acuan;
+  return `<article class="card signal ${dir} a1-run-card" role="button" tabindex="0" title="Buka chart ${x.symbol} ${x.tf}" onclick="openRunningChart('${x.symbol}','${x.tf}')" onkeydown="if(event.key==='Enter')openRunningChart('${x.symbol}','${x.tf}')">
+   <div class="signal-top">
+    <div class="signal-main">
+     <div class="dir ${dir}"><i class="fa-solid ${buy?"fa-arrow-trend-up":"fa-arrow-trend-down"}"></i></div>
+     <div>
+      <div class="symbol">${x.symbol} <span class="${buy?"b":"s"}">${x.tf} • arah bacaan ${buy?"naik":"turun"}</span></div>
+      <div class="chips"><span class="chip zone">TERFILTER ${x.target_label||""}</span>${x.rr?`<span class="chip rr">R:R 1:${Number(x.rr).toFixed(2)}</span>`:""}${x.symbol==="BTCUSD"?'<span class="chip">ATURAN EMAS</span>':""}</div>
+     </div>
+    </div>
+    <div>${status}<div class="time">${jamWib(active?x.entry_t:x.decision_t)}</div></div>
+   </div>
+   <div class="a1-run-grid">
+    <div class="a1-run-stat"><span>${active?"LEVEL ACUAN / ENTRY":"LEVEL ACUAN PLAN"}</span><b>${fmtP(acuan)}</b></div>
+    <div class="a1-run-stat"><span>INVALIDASI / STOP</span><b>${fmtP(x.invalidation)}</b></div>
+    <div class="a1-run-stat"><span>TARGET MAPPING</span><b>${fmtP(x.target)}</b></div>
+    <div class="a1-run-stat"><span>UMUR</span><b>${a1RunningAge(active&&x.entry_t?x.entry_t:x.decision_t)}</b></div>
+   </div>
+   <div class="a1-run-meta">Keputusan ${jamWib(x.decision_t)}${active?" • konfirmasi "+jamWib(x.entry_t):" • belum konfirmasi, belum sinyal"} • klik untuk buka chart ${x.symbol} ${x.tf}</div>
+  </article>`;
+ }).join("");
+}
+function openRunningChart(symbol,tf){
+ if(window.A1AnalystApi){
+  window.A1AnalystApi.setSymbol(symbol);
+  window.A1AnalystApi.setTf(tf);
+ }
+ const el=document.getElementById("a1TradingChart");
+ if(el)el.scrollIntoView({behavior:"smooth",block:"start"});
+}
 async function loadEquityCurve(year,month){
  /* v38: curve dari kumulatif R sinyal terfilter bulan itu saja. */
  const chart=document.getElementById("a1EqChart"); if(!chart)return;
@@ -3133,7 +3214,7 @@ document.querySelectorAll(".reveal").forEach(e=>io.observe(e));
 calendarViewDate=new Date(new Date().getFullYear(),new Date().getMonth(),1);
 
 
-updateTodayLine();loadHistory();loadTradeCalendar();connectStream();A1Poll(syncSignals,120000);A1Poll(loadTradeCalendar,600000);setInterval(updateSessionMonitor,1000);setInterval(updatePulseState,1200);setInterval(updateTimeline,1800);updateSessionMonitor();updatePulseState();updateTimeline();startMarketPulse();setInterval(updateTodayLine,1000);setInterval(updateLiveHub,1200);
+updateTodayLine();loadHistory();loadTradeCalendar();loadRunningSignals();A1Poll(loadRunningSignals,60000);connectStream();A1Poll(syncSignals,120000);A1Poll(loadTradeCalendar,600000);setInterval(updateSessionMonitor,1000);setInterval(updatePulseState,1200);setInterval(updateTimeline,1800);updateSessionMonitor();updatePulseState();updateTimeline();startMarketPulse();setInterval(updateTodayLine,1000);setInterval(updateLiveHub,1200);
 </script>
 
 

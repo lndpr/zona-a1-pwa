@@ -224,6 +224,9 @@ async function migratePlanPaperTables(db) {
       'ON plan_paper (symbol, decision_t)',
     'CREATE INDEX IF NOT EXISTS idx_plan_paper_history ' +
       'ON plan_paper (symbol, status, exit_t)',
+    // v39: card Sinyal Running — satu query status+TF semua simbol.
+    'CREATE INDEX IF NOT EXISTS idx_plan_paper_running ' +
+      'ON plan_paper (status, tf, decision_t)',
   ]) {
     try { await db.prepare(sql).run(); } catch (_) { /* jangan jatuhkan cron */ }
   }
@@ -927,4 +930,73 @@ export async function handlePlanPaperPublicHistory(request, env) {
   byKey[cacheKey] = { at: Date.now(), body };
   publicHistoryCacheByDb.set(db, byKey);
   return json(body, 200, { 'Cache-Control': 'public, max-age=300' });
+}
+
+/* Sinyal terfilter running untuk card Sinyal Running (v39,
+   permintaan user 22 Des 2026, mengisi area LIVE EXECUTION).
+   Semua simbol XAUUSD+BTCUSD, TF M15/M30/H1/H4 saja (M5 tidak,
+   konsisten kalender/statistik launch), status aktif (OPEN, sudah
+   konfirmasi) + menunggu konfirmasi (WAITING_CONFIRM) dibedakan.
+   Satu query terindeks status+TF + cache memori 45 detik (hemat
+   D1/request; frontend poll maks 1x/menit berhenti tab hidden).
+   Field tampil saja, label launch tanpa kata uji/paper. */
+const runningCacheByDb = new WeakMap();
+const RUNNING_TTL_MS = 45 * 1000;
+export function runningSignalView(row) {
+  const entry = row.entry_price != null ? row.entry_price : row.plan_price;
+  const risk = Math.abs(entry - row.invalidation);
+  const reward = Math.abs(row.target - entry);
+  return {
+    state: row.status === 'OPEN' ? 'active' : 'waiting',
+    symbol: row.symbol, tf: row.tf, direction: row.direction,
+    decision_t: row.decision_t, entry_t: row.entry_t,
+    plan_price: row.plan_price, entry: row.entry_price,
+    level_acuan: entry, stop: row.invalidation,
+    invalidation: row.invalidation, target: row.target,
+    rr: risk > 0 ? +(reward / risk).toFixed(2) : null,
+    target_label: row.tf === 'M15' ? 'likuiditas terdekat' : '1,5R',
+  };
+}
+export async function handlePlanPaperRunning(request, env) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS });
+  }
+  if (request.method !== 'GET') {
+    return json({ ok: false, error: 'method not allowed' }, 405);
+  }
+  const db = env[DB_BINDING];
+  const cached = db && runningCacheByDb.get(db);
+  if (cached && Date.now() - cached.at < RUNNING_TTL_MS) {
+    return json(cached.body, 200, { 'Cache-Control': 'public, max-age=45' });
+  }
+  const empty = { ok: true, label: 'Sinyal Running',
+    sublabel: 'Sinyal terfilter kandidat edge M15/M30/H1/H4 — ' +
+      'BTCUSD aturan dari emas, belum terbukti di BTC',
+    signals: [] };
+  if (!db) return json(empty, 200, { 'Cache-Control': 'public, max-age=45' });
+  let results;
+  try {
+    ({ results } = await db.prepare(
+      'SELECT symbol, tf, decision_t, direction, status, plan_price, ' +
+        'target, invalidation, entry_t, entry_price FROM plan_paper ' +
+        "WHERE status IN ('OPEN', 'WAITING_CONFIRM') " +
+        "AND tf IN ('M15','M30','H1','H4') " +
+        "AND symbol IN ('XAUUSD','BTCUSD') " +
+        'ORDER BY decision_t DESC LIMIT 16'
+    ).all());
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message || e))) {
+      return json(empty, 200, { 'Cache-Control': 'public, max-age=45' });
+    }
+    throw e;
+  }
+  const signals = (results || []).map(runningSignalView)
+    .sort((a, b) => (a.state === b.state
+      ? b.decision_t - a.decision_t
+      : a.state === 'active' ? -1 : 1));
+  const body = { ...empty, signals,
+    active: signals.filter((x) => x.state === 'active').length,
+    waiting: signals.filter((x) => x.state === 'waiting').length };
+  runningCacheByDb.set(db, { at: Date.now(), body });
+  return json(body, 200, { 'Cache-Control': 'public, max-age=45' });
 }
