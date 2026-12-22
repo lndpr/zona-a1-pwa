@@ -992,15 +992,20 @@ export async function handlePlanPaperRunning(request, env) {
   }
   /* v41: harga terakhir per simbol untuk hasil berjalan card
      (floating R). Satu query ringan candle M1 terbaru per simbol
-     (index symbol+tf+t), ikut cache 45 detik yang sama. */
+     (index symbol+tf+t), ikut cache 45 detik yang sama.
+     v42: tiap cabang UNION ALL wajib subquery — SQLite menolak
+     ORDER BY/LIMIT di cabang sebelum UNION ALL tanpa kurung
+     ("ORDER BY clause should come after UNION ALL"), dan catch di
+     bawah mengosongkan prices sehingga hasil berjalan kosong live
+     walau candle M1 ada. */
   let prices = {};
   try {
     const pr = await db.prepare(
-      "SELECT symbol, t, c, updated_at FROM candles WHERE tf = 'M1' " +
-        "AND symbol = 'XAUUSD' ORDER BY t DESC LIMIT 1 " +
+      'SELECT * FROM (SELECT symbol, t, c, updated_at FROM candles ' +
+        "WHERE tf = 'M1' AND symbol = 'XAUUSD' ORDER BY t DESC LIMIT 1) " +
         'UNION ALL ' +
-        "SELECT symbol, t, c, updated_at FROM candles WHERE tf = 'M1' " +
-        "AND symbol = 'BTCUSD' ORDER BY t DESC LIMIT 1"
+        'SELECT * FROM (SELECT symbol, t, c, updated_at FROM candles ' +
+        "WHERE tf = 'M1' AND symbol = 'BTCUSD' ORDER BY t DESC LIMIT 1)"
     ).all();
     for (const r of (pr.results || [])) {
       prices[r.symbol] = { price: r.c, t: r.t, updated_at: r.updated_at };
