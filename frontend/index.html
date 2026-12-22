@@ -1686,6 +1686,12 @@ img,iframe,video,canvas,svg{max-width:100%}
 .a1-run-stat span{display:block;font-size:8px;letter-spacing:1.1px;font-weight:800;color:#718096}
 .a1-run-stat b{display:block;margin-top:3px;font-size:13px;font-weight:900;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .a1-run-meta{margin-top:9px;font-size:11px;color:#8fa3b8}
+.a1-run-result{margin-top:10px;padding:9px 11px;border-radius:10px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);font-size:11px;color:#aebdd0}
+.a1-run-result b{font-size:15px;font-variant-numeric:tabular-nums}
+.a1-run-result .pos{color:#4ade80}.a1-run-result .neg{color:#fb7185}
+.a1-run-bar{height:5px;border-radius:99px;background:rgba(255,255,255,.08);margin-top:7px;overflow:hidden}
+.a1-run-bar i{display:block;height:100%;border-radius:99px;background:#4ade80}
+.a1-run-bar i.neg{background:#fb7185}
 .status.waiting{color:#e9b96f;background:rgba(233,185,111,.12)}
 @media(max-width:620px){.a1-run-grid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:620px){.a1-pp-card{padding:14px}.a1-pp-row{grid-template-columns:44px repeat(3,1fr)}.a1-pp-stat b{font-size:12px}}
@@ -2036,8 +2042,8 @@ window.A1ZonesLatest=null;
    
 
 
-<div class="section-head reveal"><h3>Sinyal Running</h3><span class="section-tag">LIVE EXECUTION</span></div>
-   <p class="a1-run-sub">Sinyal terfilter kandidat edge M15/M30/H1/H4 — aktif sesudah konfirmasi, menunggu konfirmasi belum sinyal. BTCUSD: aturan dari emas, belum terbukti di BTC. Bahan pantauan, bukan ajakan entry.</p>
+<div class="section-head reveal"><h3 id="a1RunningTitle">Sinyal Running — XAUUSD</h3><span class="section-tag">LIVE EXECUTION</span></div>
+   <p class="a1-run-sub" id="a1RunningSub">Sinyal terfilter XAUUSD kandidat edge M15/M30/H1/H4 — aktif sesudah konfirmasi, menunggu konfirmasi belum sinyal. Bahan pantauan, bukan ajakan entry.</p>
    <div class="a1-run-list" id="a1RunningFeed"><div class="a1-pp-empty">Memuat sinyal running…</div></div>
    <div class="feed" id="signalFeedOpen"></div>
 
@@ -2910,7 +2916,7 @@ async function loadTradeCalendar(){
    terpisah, tidak dicampur. Cache 5 menit per simbol. BTC berlabel
    aturan dari emas, belum terbukti di BTC + asumsi biaya
    spread $15 (R sesudah biaya itu). */
-let a1PlanPaperSymbol="XAUUSD";
+let a1PlanPaperSymbol=(typeof window!=="undefined"&&window.A1AnalystSymbol==="BTCUSD")?"BTCUSD":"XAUUSD";
 document.addEventListener("a1:analyst-symbol",function(ev){
  const sym=ev.detail&&ev.detail.symbol;
  if(sym&&(sym==="XAUUSD"||sym==="BTCUSD")&&sym!==a1PlanPaperSymbol){
@@ -3020,30 +3026,68 @@ async function loadPlanPaperStats(){
    area LIVE EXECUTION. Sumber kebenaran server
    GET /api/plan-paper/running (semua simbol+TF satu request,
    cache server 45 dtk). Frontend poll maks 1x/menit via A1Poll
-   (berhenti tab hidden). Klik card membuka chart simbol+TF. */
+   (berhenti tab hidden). Klik card membuka chart simbol+TF.
+   v40 (22 Des 2026): card dipisah sesuai simbol/chart yang
+   dipilih — pilih XAUUSD tampil XAUUSD saja, BTCUSD saja.
+   Simbol aktif sama dengan dashboard/Analis AI/kalender
+   (a1PlanPaperSymbol, event a1:analyst-symbol); ganti simbol
+   langsung memfilter data running yang sudah diambil di
+   frontend, TANPA request tambahan (endpoint tetap satu query
+   semua simbol). */
+let a1RunningSignals=null; /* null = belum berhasil dimuat */
+let a1RunningPrices={}; /* v41 harga terakhir per simbol dari server */
+/* v41 hasil berjalan: floating R dari entry (risiko = jarak
+   entry-invalidasi), dikurangi biaya spread definisi paper
+   (XAUUSD $0,35, BTCUSD asumsi $15) agar konsisten statistik.
+   Bukan profit asli — bahan pantauan. */
+function a1RunningResult(x,price){
+ if(price==null||!isFinite(Number(price)))return null;
+ price=Number(price);
+ const buy=x.direction==="BUY",sign=buy?1:-1;
+ if(x.state!=="active"||x.entry==null){
+  const acuan=Number(x.level_acuan);
+  return {waiting:true,price:price,
+   distAcuan:price-acuan};
+ }
+ const entry=Number(x.entry),risk=Math.abs(entry-Number(x.invalidation));
+ if(!(risk>0))return null;
+ const cost=x.symbol==="BTCUSD"?15:0.35;
+ const floatR=sign*(price-entry)/risk-cost/risk;
+ const target=Number(x.target),reward=Math.abs(target-entry);
+ const progress=reward>0?sign*(price-entry)/reward*100:0;
+ return {waiting:false,price:price,floatR:floatR,progress:progress,
+  sisaTarget:Math.abs(target-price),
+  sisaInvalidasi:Math.abs(Number(x.invalidation)-price)};
+}
+function a1RunningSymbol(){
+ return (typeof a1PlanPaperSymbol!=="undefined"&&
+   (a1PlanPaperSymbol==="XAUUSD"||a1PlanPaperSymbol==="BTCUSD"))
+  ?a1PlanPaperSymbol:"XAUUSD";
+}
 function a1RunningAge(ms){
  const m=Math.max(0,Math.floor((Date.now()-ms)/60000));
  if(m<60)return m+" mnt";
  const h=Math.floor(m/60);
  return h<24?h+" jam "+(m%60)+" mnt":Math.floor(h/24)+" hari "+(h%24)+" jam";
 }
-async function loadRunningSignals(){
+function renderRunningSignals(){
  const box=document.getElementById("a1RunningFeed"); if(!box)return;
- let d=null;
- try{
-  const r=await fetch(`${API_BASE}/api/plan-paper/running`);
-  if(!r.ok)throw new Error("HTTP "+r.status);
-  d=await r.json();
-  if(!d||d.ok!==true||!Array.isArray(d.signals))throw new Error("format tidak dikenal");
- }catch(e){
-  console.warn("Running signals load error",e);
-  if(!box.dataset.loaded)box.innerHTML='<div class="a1-pp-empty">Sinyal running belum tersedia.</div>';
+ const symbol=a1RunningSymbol();
+ const title=document.getElementById("a1RunningTitle");
+ if(title)title.textContent="Sinyal Running — "+symbol;
+ const sub=document.getElementById("a1RunningSub");
+ if(sub)sub.textContent="Sinyal terfilter "+symbol+" kandidat edge M15/M30/H1/H4 — aktif sesudah konfirmasi, menunggu konfirmasi belum sinyal."
+  +(symbol==="BTCUSD"?" BTCUSD: aturan dari emas, belum terbukti di BTC.":"")
+  +" Hasil berjalan dalam R dari harga terakhir (sesudah biaya spread), bukan profit asli. Bahan pantauan, bukan ajakan entry.";
+ if(!Array.isArray(a1RunningSignals)){
+  box.innerHTML='<div class="a1-pp-empty">'
+   +((box.dataset&&box.dataset.loaded)?"Sinyal running "+symbol+" belum tersedia."
+     :"Memuat sinyal running "+symbol+"…")+'</div>';
   return;
  }
- box.dataset.loaded="1";
- const list=d.signals;
+ const list=a1RunningSignals.filter(x=>x&&x.symbol===symbol);
  if(!list.length){
-  box.innerHTML='<div class="a1-pp-empty">Belum ada posisi berjalan — tidak ada sinyal terfilter running saat ini.</div>';
+  box.innerHTML='<div class="a1-pp-empty">Belum ada posisi berjalan — tidak ada sinyal terfilter '+symbol+' running saat ini.</div>';
   return;
  }
  const fmtP=v=>v==null||!isFinite(Number(v))?"—":Number(v).toLocaleString("id-ID",{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -3072,10 +3116,46 @@ async function loadRunningSignals(){
     <div class="a1-run-stat"><span>TARGET MAPPING</span><b>${fmtP(x.target)}</b></div>
     <div class="a1-run-stat"><span>UMUR</span><b>${a1RunningAge(active&&x.entry_t?x.entry_t:x.decision_t)}</b></div>
    </div>
+   ${(()=>{const pr=a1RunningPrices[x.symbol];const r=a1RunningResult(x,pr&&pr.price);
+    if(!r)return '<div class="a1-run-result">Hasil berjalan belum tersedia — harga terakhir '+x.symbol+' belum masuk.</div>';
+    const stale=pr&&pr.updated_at&&(Date.now()-pr.updated_at>5*60000);
+    const hargaTxt='Harga saat ini <b>'+fmtP(r.price)+'</b>'+(pr&&pr.updated_at?' • update '+jamWib(pr.updated_at)+(stale?' (harga basi)':''):'');
+    if(r.waiting)return '<div class="a1-run-result">'+hargaTxt+' • jarak ke level acuan plan <b>'+(r.distAcuan>=0?'+':'−')+fmtP(Math.abs(r.distAcuan))+'</b> ('+(r.distAcuan>=0?'di atas':'di bawah')+' acuan) • belum konfirmasi, belum sinyal</div>';
+    const pos=r.floatR>=0,cls=pos?'pos':'neg';
+    const pct=Math.max(0,Math.min(100,r.progress));
+    return '<div class="a1-run-result">Hasil berjalan <b class="'+cls+'">'+(pos?'+':'−')+Math.abs(r.floatR).toFixed(2).replace('.',',')+'R</b> • '+hargaTxt
+     +' • progres ke target '+r.progress.toFixed(0)+'% • sisa ke target '+fmtP(r.sisaTarget)+' / ke invalidasi '+fmtP(r.sisaInvalidasi)
+     +'<div class="a1-run-bar"><i class="'+(pos?'':'neg')+'" style="width:'+pct.toFixed(0)+'%"></i></div></div>';})()}
    <div class="a1-run-meta">Keputusan ${jamWib(x.decision_t)}${active?" • konfirmasi "+jamWib(x.entry_t):" • belum konfirmasi, belum sinyal"} • klik untuk buka chart ${x.symbol} ${x.tf}</div>
   </article>`;
  }).join("");
 }
+async function loadRunningSignals(){
+ const box=document.getElementById("a1RunningFeed"); if(!box)return;
+ let d=null;
+ try{
+  const r=await fetch(`${API_BASE}/api/plan-paper/running`);
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  d=await r.json();
+  if(!d||d.ok!==true||!Array.isArray(d.signals))throw new Error("format tidak dikenal");
+ }catch(e){
+  console.warn("Running signals load error",e);
+  if(!Array.isArray(a1RunningSignals)){box.dataset.loaded="1";renderRunningSignals();}
+  return;
+ }
+ box.dataset.loaded="1";
+ a1RunningSignals=d.signals; a1RunningPrices=d.prices||{};
+ renderRunningSignals();
+}
+/* Ganti simbol aktif -> card langsung ikut dari data yang sudah
+   diambil (listener statistik di atas memperbarui
+   a1PlanPaperSymbol lebih dulu karena terdaftar lebih awal).
+   Tanpa fetch baru; poll berikutnya tetap 1x/menit. */
+document.addEventListener("a1:analyst-symbol",function(ev){
+ const sym=ev.detail&&ev.detail.symbol;
+ if(sym==="XAUUSD"||sym==="BTCUSD")renderRunningSignals();
+});
+renderRunningSignals(); /* judul/subjudul ikut simbol awal (deep-link) */
 function openRunningChart(symbol,tf){
  if(window.A1AnalystApi){
   window.A1AnalystApi.setSymbol(symbol);

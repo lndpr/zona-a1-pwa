@@ -990,11 +990,27 @@ export async function handlePlanPaperRunning(request, env) {
     }
     throw e;
   }
+  /* v41: harga terakhir per simbol untuk hasil berjalan card
+     (floating R). Satu query ringan candle M1 terbaru per simbol
+     (index symbol+tf+t), ikut cache 45 detik yang sama. */
+  let prices = {};
+  try {
+    const pr = await db.prepare(
+      "SELECT symbol, t, c, updated_at FROM candles WHERE tf = 'M1' " +
+        "AND symbol = 'XAUUSD' ORDER BY t DESC LIMIT 1 " +
+        'UNION ALL ' +
+        "SELECT symbol, t, c, updated_at FROM candles WHERE tf = 'M1' " +
+        "AND symbol = 'BTCUSD' ORDER BY t DESC LIMIT 1"
+    ).all();
+    for (const r of (pr.results || [])) {
+      prices[r.symbol] = { price: r.c, t: r.t, updated_at: r.updated_at };
+    }
+  } catch (e) { prices = {}; }
   const signals = (results || []).map(runningSignalView)
     .sort((a, b) => (a.state === b.state
       ? b.decision_t - a.decision_t
       : a.state === 'active' ? -1 : 1));
-  const body = { ...empty, signals,
+  const body = { ...empty, signals, prices, server_time: Date.now(),
     active: signals.filter((x) => x.state === 'active').length,
     waiting: signals.filter((x) => x.state === 'waiting').length };
   runningCacheByDb.set(db, { at: Date.now(), body });
