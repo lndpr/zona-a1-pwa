@@ -4533,6 +4533,11 @@
       // Viewport zoom/pan: {start, end} indeks candle terlihat [start, end).
       // null = jendela bawaan (bar terakhir, 120 di HP / 170 di layar lebar).
       view: null,
+      // Pan vertikal v43: {min,max} skala harga beku pilihan user.
+      // null = auto-fit bar terlihat. Sekali digeser atas/bawah,
+      // skala TIDAK auto-fit lagi sampai Reset/Kembali ke live/
+      // ganti TF/simbol — candle baru tidak menarik paksa.
+      priceView: null,
       anim: null,
       sourceLabel: opts.sourceLabel || '',
       busy: false,
@@ -4738,6 +4743,12 @@
       b.addEventListener('click', spec[2]);
       zoomGroup.appendChild(b);
     });
+    var liveBtn = el('button', 'maa-btn maa-live-btn', 'Kembali ke live');
+    liveBtn.type = 'button';
+    liveBtn.title = 'Kembali ke candle terakhir + skala harga otomatis';
+    liveBtn.style.display = 'none';
+    liveBtn.addEventListener('click', function () { resetZoom(); });
+    zoomGroup.appendChild(liveBtn);
     var viewHint = el('span', 'maa-view-hint', '');
     viewHint.setAttribute('aria-live', 'polite');
     zoomGroup.appendChild(viewHint);
@@ -5319,7 +5330,7 @@
       state.lock = null;
       state.lockAgeBars = 0;
       state.lockNote = null;
-      state.view = null;
+      state.view = null; state.priceView = null;
       state.hoverI = null;
       state.loading = true;
       state.dataLive = false;
@@ -5362,7 +5373,7 @@
           state.candles = pair[0];
           state.candlesTf = tf;
           state.loading = false;
-          state.view = null;
+          state.view = null; state.priceView = null;
           state.hoverI = null;
           if (!restoreLock(tf)) showPlain();
         }, function () {
@@ -5396,7 +5407,7 @@
       state.lock = null;
       state.lockAgeBars = 0;
       state.lockNote = null;
-      state.view = null;
+      state.view = null; state.priceView = null;
       state.hoverI = null;
       state.loading = true;
       analyzeBtn.disabled = true;
@@ -5418,7 +5429,7 @@
         state.candles = candles;
         state.candlesTf = tf;
         state.loading = false;
-        state.view = null; // ganti TF/sumber data: zoom kembali ke bawaan
+        state.view = null; state.priceView = null; // ganti TF/sumber data: zoom kembali ke bawaan
         state.hoverI = null;
         // Ganti TF kembali polos, KECUALI TF ini punya plan terkunci
         // yang belum selesai: plan yang sama ditampilkan lagi.
@@ -5671,7 +5682,7 @@
         // Kunci lama diganti kunci plan aktif terbaru — dicari dari
         // AWAL plan itu terbentuk, bukan dikunci ulang di tengah.
         state.candles = state.candles.slice(-240);
-        state.view = null;
+        state.view = null; state.priceView = null;
         state.lockNote = null;
       }
       if (!isLiveMode()) applyZonaResult(demoZonaResult(state.tf), state.tf);
@@ -5909,7 +5920,10 @@
         ? clamp(Math.round(state.view.end - state.view.start), minCount, total)
         : Math.min(total, wrapW < 520 ? 120 : 170);
       var end = state.view ? clamp(Math.round(state.view.end), count, total) : total;
-      return { start: end - count, end: end, count: count, total: total };
+      return { start: end - count, end: end, count: count, total: total,
+        priceMin: state.priceView ? state.priceView.min : null,
+        priceMax: state.priceView ? state.priceView.max : null,
+        atLatest: end >= total };
     }
     function applyView(start, count) {
       var total = state.candles.length;
@@ -5928,19 +5942,41 @@
       var frac = v.count ? (anchor - v.start) / v.count : 1;
       applyView(Math.round(anchor - frac * newCount), newCount);
     }
+    /* Pan vertikal: geser skala harga beku sebesar dy piksel dari
+       skala awal seretan (base). Seret ke bawah = candle ikut turun
+       (min/max naik). Dibatasi agar tidak hilang tanpa batas:
+       pusat skala tetap dalam rentang data +/- satu rentang skala. */
+    function applyPricePan(dyPx, base, geom) {
+      var g = geom || state._geom;
+      if (!base || !g || !(g.plotH > 0)) return;
+      var range = base.max - base.min;
+      if (!(range > 0)) return;
+      var shift = dyPx * range / g.plotH;
+      var min = base.min + shift, max = base.max + shift;
+      if (isNum(g.dataMin) && isNum(g.dataMax)) {
+        var center = (min + max) / 2;
+        var lo = g.dataMin - range, hi = g.dataMax + range;
+        var clamped = clamp(center, lo, hi);
+        min += clamped - center; max += clamped - center;
+      }
+      state.priceView = { min: min, max: max };
+    }
     function resetZoom() {
-      state.view = null;
+      state.view = null; state.priceView = null;
       draw(state.anim ? state.anim.progress : 1);
     }
     function updateViewHint(v) {
-      if (!v.total) { viewHint.textContent = ''; return; }
+      if (!v.total) { viewHint.textContent = ''; liveBtn.style.display = 'none'; return; }
+      liveBtn.style.display = (v.end < v.total || state.priceView) ? '' : 'none';
       var fmtDay = function (t) {
         return new Date(t).toLocaleDateString('id-ID',
           { day: '2-digit', month: 'short', timeZone: 'Asia/Jakarta' });
       };
       var text = v.count + ' bar • ' + fmtDay(state.candles[v.start].t) +
         ' – ' + fmtDay(state.candles[v.end - 1].t) +
-        (v.end < v.total ? ' • riwayat' : '');
+        (v.end < v.total ? ' • riwayat' : '') +
+        (state.priceView ? ' • skala harga manual' : '') +
+        ' • seret untuk geser atas-bawah-kiri-kanan';
       if (viewHint.textContent !== text) viewHint.textContent = text;
     }
 
@@ -6049,9 +6085,11 @@
       }
       var padP = (maxP - minP) * 0.07 || 1;
       minP -= padP; maxP += padP;
+      // v43 pan vertikal: skala manual user menang atas auto-fit.
+      if (state.priceView) { minP = state.priceView.min; maxP = state.priceView.max; }
       // Kamera sinematik (hanya selama animasi): skala harga mengerucut ke
       // zona aktif/terdekat + level trade, lalu melebar lagi ke skala penuh.
-      if (prog < 1 && a && a.zonaSignal && atLatest && state.layers.zona && isNum(a.atr)) {
+      if (prog < 1 && !state.priceView && a && a.zonaSignal && atLatest && state.layers.zona && isNum(a.atr)) {
         var camZone = a.zonaSignal.activeZone || a.zonaSignal.nearest;
         var camK = camBell(prog);
         if (camZone && camK > 0 && camZone.distance <= 4 * a.atr) {
@@ -6324,7 +6362,14 @@
         drawMacd(ctx, a, start, end, x, padL, plotW,
           padT + plotH + 14 + (rsiH ? rsiH + 14 : 0), macdH, p1);
       }
-      state._geom = { start: start, end: end, count: visible, total: candles.length, stepX: stepX, padL: padL, plotW: plotW };
+      var dataMin = Infinity, dataMax = -Infinity;
+      for (i = 0; i < candles.length; i++) {
+        dataMin = Math.min(dataMin, candles[i].l);
+        dataMax = Math.max(dataMax, candles[i].h);
+      }
+      state._geom = { start: start, end: end, count: visible, total: candles.length,
+        stepX: stepX, padL: padL, plotW: plotW, padT: padT, plotH: plotH,
+        minP: minP, maxP: maxP, dataMin: dataMin, dataMax: dataMax };
     }
 
     function drawLine(ctx, arr, start, end, x, y, color, width, prog) {
@@ -7341,7 +7386,8 @@
       panel.innerHTML = html;
     }
 
-    /* Interaksi chart: hover/tap = readout OHLC; seret = pan; roda mouse
+    /* Interaksi chart: hover/tap = readout OHLC; seret = pan bebas
+       atas-bawah-kiri-kanan (v43); roda mouse
        = zoom di kursor; cubit dua jari = zoom di titik tengah; klik dua
        kali / tombol 0 = reset. Zoom/pan boleh saat animasi drawing jalan
        (gambar ulang di progress yang sama, rAF tetap lanjut); readout
@@ -7377,17 +7423,24 @@
     }
     var pointers = {};   // pointerId -> {x, y}
     var pointerCount = 0;
-    var drag = null;     // {id, startX, viewStart, count, moved}
-    var pinch = null;    // {dist, view, anchor}
+    var drag = null;     // {id, startX, startY, viewStart, count, priceBase, moved}
+    var lastTap = null;  // {t, x, y} double-tap reset (sentuh)
+    var pinch = null;    // {dist, view, anchor, midX, midY, priceBase}
     function pinchDist() {
       var pts = Object.keys(pointers).map(function (k) { return pointers[k]; });
       if (pts.length < 2) return 0;
       var dx = pts[0].x - pts[1].x, dy = pts[0].y - pts[1].y;
       return Math.sqrt(dx * dx + dy * dy);
     }
-    function pinchMidX() {
+    function pinchMid() {
       var pts = Object.keys(pointers).map(function (k) { return pointers[k]; });
-      return pts.length < 2 ? 0 : (pts[0].x + pts[1].x) / 2;
+      return pts.length < 2 ? { x: 0, y: 0 }
+        : { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+    }
+    function priceBaseNow() {
+      var g = state._geom;
+      return g && isNum(g.minP) && isNum(g.maxP)
+        ? { min: g.minP, max: g.maxP } : null;
     }
     canvas.addEventListener('pointerdown', function (ev) {
       var pos = pointerPos(ev);
@@ -7399,10 +7452,14 @@
       } catch (e) { /* capture opsional */ }
       if (pointerCount === 2) {
         drag = null;
-        pinch = { dist: pinchDist(), view: effectiveView(), anchor: barAtX(pinchMidX()) };
+        var mid0 = pinchMid();
+        pinch = { dist: pinchDist(), view: effectiveView(),
+          anchor: barAtX(mid0.x), midX: mid0.x, midY: mid0.y,
+          priceBase: priceBaseNow() };
       } else if (pointerCount === 1) {
         var v = effectiveView();
-        drag = { id: id, startX: pos.x, viewStart: v.start, count: v.count, moved: false };
+        drag = { id: id, startX: pos.x, startY: pos.y, viewStart: v.start,
+          count: v.count, priceBase: priceBaseNow(), moved: false };
         onHover(ev); // tap langsung menampilkan readout
       }
     });
@@ -7413,17 +7470,29 @@
       if (pinch && pointerCount >= 2) {
         var dist = pinchDist();
         if (dist > 0 && pinch.dist > 0) {
+          // Cubit = zoom; titik tengah ikut menggeser dua sumbu.
+          var mid = pinchMid();
+          var gP = state._geom;
+          applyPricePan(mid.y - pinch.midY, pinch.priceBase, gP);
           zoomBy(pinch.dist / dist, pinch.anchor, pinch.view);
+          if (gP && gP.stepX > 0 && Math.abs(mid.x - pinch.midX) > 0) {
+            var vP = effectiveView();
+            applyView(vP.start - (mid.x - pinch.midX) / gP.stepX, vP.count);
+          }
         }
         return;
       }
       if (drag && drag.id === id && (ev.buttons || ev.pointerType === 'touch')) {
         var dx = pos.x - drag.startX;
-        if (Math.abs(dx) > 4) drag.moved = true;
+        var dy = pos.y - drag.startY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) drag.moved = true;
         if (drag.moved) {
           canvas.classList.add('is-panning');
           var g = state._geom;
           if (g && g.stepX > 0) {
+            // Pan bebas dua sumbu dalam satu gambar ulang: vertikal
+            // membekukan skala harga, horizontal menggeser jendela.
+            if (Math.abs(dy) > 4) applyPricePan(dy, drag.priceBase, g);
             applyView(drag.viewStart - dx / g.stepX, drag.count);
           }
           return;
@@ -7436,7 +7505,20 @@
       if (pointers[id]) { delete pointers[id]; pointerCount--; }
       if (pointerCount < 2) pinch = null;
       if (drag && drag.id === id) {
-        if (!drag.moved) onHover(ev); // tap: readout di titik sentuh
+        if (!drag.moved) {
+          onHover(ev); // tap: readout di titik sentuh
+          // Double-tap sentuh = reset seperti double-click mouse.
+          var pos = pointerPos(ev), now = Date.now();
+          if (ev.pointerType === 'touch' && lastTap &&
+              now - lastTap.t < 350 &&
+              Math.abs(pos.x - lastTap.x) < 40 &&
+              Math.abs(pos.y - lastTap.y) < 40) {
+            lastTap = null;
+            resetZoom();
+          } else if (ev.pointerType === 'touch') {
+            lastTap = { t: now, x: pos.x, y: pos.y };
+          }
+        }
         drag = null;
         canvas.classList.remove('is-panning');
       }
@@ -7458,6 +7540,15 @@
       if (ev.key === '+' || ev.key === '=') { ev.preventDefault(); zoomBy(0.75); }
       else if (ev.key === '-' || ev.key === '_') { ev.preventDefault(); zoomBy(1.33); }
       else if (ev.key === '0') { ev.preventDefault(); resetZoom(); }
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        var vK = effectiveView();
+        applyView(vK.start + (ev.key === 'ArrowLeft' ? -10 : 10), vK.count);
+      } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        ev.preventDefault();
+        applyPricePan(ev.key === 'ArrowUp' ? -40 : 40, priceBaseNow());
+        draw(state.anim ? state.anim.progress : 1);
+      }
     });
 
     var resizeTimer = null;
@@ -7646,6 +7737,15 @@
       zoomIn: function () { zoomBy(0.75); },
       zoomOut: function () { zoomBy(1.33); },
       resetZoom: resetZoom,
+      /* Geser chart bebas dua sumbu (piksel): dx>0 candle ke kanan,
+         dy>0 candle ke bawah. Dipakai tes interaksi pan v43. */
+      panBy: function (dxPx, dyPx) {
+        var g = state._geom, v = effectiveView();
+        if (!g || !(g.stepX > 0)) return v;
+        if (dyPx) applyPricePan(dyPx, priceBaseNow(), g);
+        applyView(v.start - (dxPx || 0) / g.stepX, v.count);
+        return effectiveView();
+      },
       destroy: function () {
         state.loadSeq++; // muatan yang masih terbang tidak diterapkan lagi
         cancelAnimation();
